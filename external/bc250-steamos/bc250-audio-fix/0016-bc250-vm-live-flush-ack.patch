@@ -1,0 +1,226 @@
+From a4fb0ffdcf589bce51300bd31f788d9ee952afb9 Mon Sep 17 00:00:00 2001
+From: MastaG <mastag@gmail.com>
+Date: Fri, 4 Dec 2026 16:51:58 +0100
+Subject: [PATCH] drm/amdgpu: BC-250 live VM flush: no success or credit
+ without an ACK
+
+Found in review by David Moraza Sanchez:
+
+- The BC-250 invalidation (gmc_v10_0_flush_gpu_tlb_internal) logged a
+  semaphore or ACK timeout and returned nothing, so AMDGPU_VM_OP_BC250_FLUSH
+  reported success and, with amdgpu.bc250_vm_flush=2, credited the VMIDs:
+  the next job could skip its VM flush after an invalidation that never
+  happened. It now returns -ETIMEDOUT, the op returns it and credits
+  nothing, and userspace takes its fallback (KytyPS5-Native ends the
+  stream). The other callers still ignore the result.
+- The TLB sequence was read after the waits. A page-directory update
+  (moved page tables) counts once, when it is submitted, so one submitted
+  in between was credited before its PDEs were written. The sequence is
+  now read with the fences, under the root reservation every locked
+  update holds: everything it counts is waited for.
+- last_unlocked is swapped under the eviction lock by the unlocked updates
+  (amdgpu_vm_eviction_lock() on 7.3);
+  its reference is now taken under that lock.
+- The statistics counters are atomic.
+
+Reported-by: David Moraza Sanchez <dmorazasanchezmendo@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+[bc250-steamos-real-toolkit] Ported to linux-neptune-72 7.2.7 (Valve
+already carries its own amdgpu_vm_update_ctx / explicit-sync series, so
+upstream 0030/0031 are not needed and call sites use ctx->adev/ctx->vm).
+Upstream: MastaG/linux-cachyos-bc250 patches/linux-cachyos/0038-bc250-vm-live-flush-ack.patch
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.h
+index a8a0457..85e744a 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.h
+@@ -374,7 +374,8 @@ struct amdgpu_gmc {
+ 	 * VMID's TLBs on a hub through MMIO now, without a ring; the KFD VMIDs
+ 	 * the interrupt handler's VMID LUT binds to @pasid.
+ 	 */
+-	void (*bc250_flush_vmid)(struct amdgpu_device *adev, u32 vmid, u32 vmhub);
++	/* 0, or -ETIMEDOUT when the invalidation was not acknowledged */
++	int (*bc250_flush_vmid)(struct amdgpu_device *adev, u32 vmid, u32 vmhub);
+ 	u32 (*bc250_kfd_vmids)(struct amdgpu_device *adev, u16 pasid);
+ };
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index 65247f9..65c3f45 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -1277,14 +1277,24 @@ MODULE_PARM_DESC(bc250_vm_flush,
+ 		 "BC-250: AMDGPU_VM_OP_BC250_FLUSH (0 = refused, 1 = invalidate, 2 = invalidate and credit the VMIDs' flush state (default))");
+ 
+ /* calls, calls that waited for updates in flight, timeouts, calls that credited */
+-static unsigned long amdgpu_bc250_vm_flush_stats[4];
+-static int amdgpu_bc250_vm_flush_stats_n = ARRAY_SIZE(amdgpu_bc250_vm_flush_stats);
+-module_param_array_named(bc250_vm_flush_stats, amdgpu_bc250_vm_flush_stats, ulong,
+-			 &amdgpu_bc250_vm_flush_stats_n, 0444);
++static atomic_long_t amdgpu_bc250_vm_flush_stats[4];
++
++static int amdgpu_bc250_vm_flush_stats_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%ld,%ld,%ld,%ld\n",
++			  atomic_long_read(&amdgpu_bc250_vm_flush_stats[0]),
++			  atomic_long_read(&amdgpu_bc250_vm_flush_stats[1]),
++			  atomic_long_read(&amdgpu_bc250_vm_flush_stats[2]),
++			  atomic_long_read(&amdgpu_bc250_vm_flush_stats[3]));
++}
++
++static const struct kernel_param_ops amdgpu_bc250_vm_flush_stats_ops = {
++	.get = amdgpu_bc250_vm_flush_stats_get,
++};
++module_param_cb(bc250_vm_flush_stats, &amdgpu_bc250_vm_flush_stats_ops, NULL, 0444);
+ MODULE_PARM_DESC(bc250_vm_flush_stats,
+ 		 "BC-250: AMDGPU_VM_OP_BC250_FLUSH calls, waits for updates in flight, timeouts, credits (statistics)");
+-#define BC250_VM_FLUSH_STAT(i) \
+-	WRITE_ONCE(amdgpu_bc250_vm_flush_stats[i], amdgpu_bc250_vm_flush_stats[i] + 1)
++#define BC250_VM_FLUSH_STAT(i) atomic_long_inc(&amdgpu_bc250_vm_flush_stats[i])
+ 
+ /**
+  * amdgpu_vm_bc250_flush - make a VM's page-table updates visible to its running work
+@@ -1341,7 +1351,20 @@ int amdgpu_vm_bc250_flush(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 		return r;
+ 	deps[0] = dma_fence_get(vm->bc250_last_pt[0]);
+ 	deps[1] = dma_fence_get(vm->bc250_last_pt[1]);
++	/* The unlocked (MMU notifier) updates swap it under the eviction lock. */
++	amdgpu_vm_eviction_lock(vm);
+ 	deps[2] = dma_fence_get(vm->last_unlocked);
++	amdgpu_vm_eviction_unlock(vm);
++	/*
++	 * The sequence is read with the fences, under the root reservation that
++	 * every locked page-table update holds: each update it counts is one of
++	 * the fences waited for below. A page-directory update (moved page
++	 * tables) counts once, when it is submitted, so a sequence read after
++	 * the waits could take in one submitted meanwhile and credit it before
++	 * its PDEs are written. Read here, a later update only means less
++	 * credit.
++	 */
++	seq = amdgpu_vm_tlb_seq(vm);
+ 	amdgpu_bo_unreserve(vm->root.bo);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(deps); i++) {
+@@ -1366,14 +1389,6 @@ int amdgpu_vm_bc250_flush(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 		}
+ 	}
+ 
+-	/*
+-	 * Read after the updates landed. An update counts in the sequence when it
+-	 * is submitted and again when it is done, so one submitted since is not
+-	 * taken for flushed by a credit below: its second step moves the
+-	 * sequence past it.
+-	 */
+-	seq = amdgpu_vm_tlb_seq(vm);
+-
+ 	for_each_set_bit(hub, adev->vmhubs_mask, AMDGPU_MAX_VMHUBS) {
+ 		struct amdgpu_vmid_mgr *id_mgr = &adev->vm_manager.id_mgr[hub];
+ 
+@@ -1392,14 +1407,21 @@ int amdgpu_vm_bc250_flush(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 	amdgpu_gfx_off_ctrl(adev, false);
+ 	for_each_set_bit(hub, adev->vmhubs_mask, AMDGPU_MAX_VMHUBS)
+ 		for_each_set_bit(vmid, &vmids[hub], AMDGPU_NUM_VMID)
+-			adev->gmc.bc250_flush_vmid(adev, vmid, hub);
++			if (adev->gmc.bc250_flush_vmid(adev, vmid, hub))
++				r = -ETIMEDOUT;
+ 	if ((flags & AMDGPU_VM_BC250_FLUSH_KFD) && adev->gmc.bc250_kfd_vmids) {
+ 		kfd = adev->gmc.bc250_kfd_vmids(adev, vm->pasid);
+ 		for_each_set_bit(vmid, &kfd, AMDGPU_NUM_VMID)
+-			adev->gmc.bc250_flush_vmid(adev, vmid, AMDGPU_GFXHUB(0));
++			if (adev->gmc.bc250_flush_vmid(adev, vmid, AMDGPU_GFXHUB(0)))
++				r = -ETIMEDOUT;
+ 	}
+ 	amdgpu_gfx_off_ctrl(adev, true);
+ 	up_read(&adev->reset_domain->sem);
++	/* An invalidation that was not acknowledged is neither success nor credit. */
++	if (r) {
++		BC250_VM_FLUSH_STAT(2);
++		goto out_put;
++	}
+ 
+ 	if (mode >= 2) {
+ 		for_each_set_bit(hub, adev->vmhubs_mask, AMDGPU_MAX_VMHUBS) {
+diff --git a/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c
+index 0dadbdc..58554ec 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c
+@@ -254,7 +254,7 @@ static bool gmc_v10_0_get_atc_vmid_pasid_mapping_info(
+  *
+  * Flush the TLB for the requested page table.
+  */
+-static void gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
++static int gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
+ 					     uint32_t vmid, uint32_t vmhub,
+ 					     uint32_t flush_type,
+ 					     bool gfx1013_pasid_path)
+@@ -268,6 +268,7 @@ static void gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
+ 	u32 sem, req, ack;
+ 	unsigned int i;
+ 	u32 tmp;
++	int r = 0; /* -ETIMEDOUT: the semaphore or the ACK timed out */
+ 
+ 	if (gfx1013_pasid_path && vmhub == AMDGPU_GFXHUB(0) &&
+ 	    flush_type == 2)
+@@ -295,7 +296,7 @@ static void gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
+ 	    (amdgpu_sriov_runtime(adev) || !amdgpu_sriov_vf(adev))) {
+ 		amdgpu_gmc_fw_reg_write_reg_wait(adev, req, ack, inv_req,
+ 						 1 << vmid, GET_INST(GC, 0));
+-		return;
++		return 0;
+ 	}
+ 
+ 	/* This path is needed before KIQ/MES/GFXOFF are set up */
+@@ -319,8 +320,10 @@ static void gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
+ 			udelay(1);
+ 		}
+ 
+-		if (i >= adev->usec_timeout)
++		if (i >= adev->usec_timeout) {
+ 			DRM_ERROR("Timeout waiting for sem acquire in VM flush!\n");
++			r = -ETIMEDOUT;
++		}
+ 	}
+ 
+ 	WREG32_RLC_NO_KIQ(req, inv_req, hub_ip);
+@@ -349,9 +352,12 @@ static void gmc_v10_0_flush_gpu_tlb_internal(struct amdgpu_device *adev,
+ 
+ 	spin_unlock(&adev->gmc.invalidate_lock);
+ 
+-	if (i >= adev->usec_timeout)
++	if (i >= adev->usec_timeout) {
+ 		dev_err(adev->dev, "Timeout waiting for VM flush hub: %d!\n",
+ 			vmhub);
++		r = -ETIMEDOUT;
++	}
++	return r;
+ }
+ 
+ static void gmc_v10_0_flush_gpu_tlb(struct amdgpu_device *adev, uint32_t vmid,
+@@ -388,10 +394,10 @@ static bool gmc_v10_0_is_bc250(struct amdgpu_device *adev)
+  * running on the VMID meanwhile; the invalidation is made for that (the PS5
+  * kernel invalidates a running title's VMID the same way).
+  */
+-static void gmc_v10_0_bc250_flush_vmid(struct amdgpu_device *adev, u32 vmid,
+-				       u32 vmhub)
++static int gmc_v10_0_bc250_flush_vmid(struct amdgpu_device *adev, u32 vmid,
++				      u32 vmhub)
+ {
+-	gmc_v10_0_flush_gpu_tlb_internal(adev, vmid, vmhub, 0, true);
++	return gmc_v10_0_flush_gpu_tlb_internal(adev, vmid, vmhub, 0, true);
+ }
+ 
+ /*
+diff --git a/include/uapi/drm/amdgpu_drm.h b/include/uapi/drm/amdgpu_drm.h
+index 03ed66a..f160996 100644
+--- a/include/uapi/drm/amdgpu_drm.h
++++ b/include/uapi/drm/amdgpu_drm.h
+@@ -606,7 +606,8 @@ struct drm_amdgpu_userq_wait {
+  * AMDGPU_VM_BC250_FLUSH_OUT_WAITED when updates were still in flight.
+  *
+  * -EOPNOTSUPP on another device or with amdgpu.bc250_vm_flush=0, -ETIMEDOUT
+- * when the updates did not land in time, -EBUSY with
++ * when the updates did not land in time or an invalidation was not
++ * acknowledged (nothing is credited then), -EBUSY with
+  * AMDGPU_VM_BC250_FLUSH_NOWAIT while updates are in flight, or during a reset.
+  * AMDGPU_VM_BC250_FLUSH_PROBE does nothing and reports whether it is there.
+  */

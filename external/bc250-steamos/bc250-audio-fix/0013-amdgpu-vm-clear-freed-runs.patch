@@ -1,0 +1,85 @@
+From 745ffeccd6a9712ef37d7d7c70c37c702f639aef Mon Sep 17 00:00:00 2001
+From: MastaG <mastag@gmail.com>
+Date: Wed, 2 Dec 2026 08:47:36 +0100
+Subject: [PATCH] drm/amdgpu: clear adjacent freed mappings with one PT update
+
+amdgpu_vm_clear_freed() builds one page-table update per freed mapping,
+each with its own SDMA job, IB and TLB fence. A GEM_VA that replaces a
+range holding tens of thousands of small mappings (KytyPS5-Native
+unmapping a large guest region: 54,211 mappings, ~25 GiB) then exhausts
+the IB suballocator; drm_suballoc_new() waits for earlier jobs and the
+ioctl takes ~0.7 s, stalling the title's loading screen.
+
+Clear each run of adjacent freed mappings with one update instead. The
+mappings are still freed one by one, each with the run's fence. The
+freed list comes in address order (ascending or descending), so runs
+are found without sorting.
+
+Tested on a BC-250 (7.4-rc5) with KytyPS5-Native unmapping such a
+region with one GEM_VA: that unmap went from ~730 ms to ~123 ms (both
+runs); without the emulator batching its GEM_VAs it stays ~1 s. No VM
+faults in dmesg over 3 x 150 s of play.
+
+[bc250-steamos-real-toolkit] Ported to linux-neptune-72 7.2.7 (Valve
+already carries its own amdgpu_vm_update_ctx / explicit-sync series, so
+upstream 0030/0031 are not needed and call sites use ctx->adev/ctx->vm).
+Upstream: MastaG/linux-cachyos-bc250 patches/linux-cachyos/0035-amdgpu-vm-clear-freed-runs.patch
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index d3c3d7a..9c137ed 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -1753,17 +1753,50 @@ int amdgpu_vm_clear_freed(struct amdgpu_vm_update_ctx *ctx,
+ 		return r;
+ 
+ 	while (!list_empty(&ctx->freed)) {
++		struct amdgpu_bo_va_mapping *next;
++		uint64_t start, last;
++		LIST_HEAD(run);
++
+ 		mapping = list_first_entry(&ctx->freed,
+ 					   struct amdgpu_bo_va_mapping, list);
++		start = mapping->start;
++		last = mapping->last;
++		list_move_tail(&mapping->list, &run);
++
++		/*
++		 * BC-250: one update clears a run of adjacent freed mappings.
++		 * Replacing a range that holds thousands of small mappings (an
++		 * emulator unmapping a large guest region) otherwise builds one
++		 * SDMA job, IB and TLB fence per mapping, exhausts the IB pool
++		 * and stalls the ioctl for about a second.
++		 */
++		while (!list_empty(&ctx->freed)) {
++			next = list_first_entry(&ctx->freed,
++						struct amdgpu_bo_va_mapping, list);
++			if (next->start == last + 1)
++				last = next->last;
++			else if (next->last + 1 == start)
++				start = next->start;
++			else
++				break;
++			list_move_tail(&next->list, &run);
++		}
++
+ 		r = amdgpu_vm_update_range(ctx, false, false, true, false,
+-					   mapping->start, mapping->last, 0, 0,
++					   start, last, 0, 0,
+ 					   0, NULL, NULL, &f);
+ 		if (r) {
++			/* as before: unfreed mappings stay on ctx->freed */
++			list_splice(&run, &ctx->freed);
+ 			dma_fence_put(f);
+ 			return r;
+ 		}
+-		list_del(&mapping->list);
+-		amdgpu_vm_free_mapping(ctx->adev, ctx->vm, mapping, f);
++		while (!list_empty(&run)) {
++			mapping = list_first_entry(&run,
++						   struct amdgpu_bo_va_mapping, list);
++			list_del(&mapping->list);
++			amdgpu_vm_free_mapping(ctx->adev, ctx->vm, mapping, f);
++		}
+ 	}
+ 
+ 	if (fence && f) {

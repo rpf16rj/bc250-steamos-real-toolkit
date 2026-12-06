@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cralant <6611289+Cralant@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 15:03:01 +0000
+Subject: [PATCH] drm/amdgpu: BC-250 2 MiB CPU mappings of cached GTT BOs
+ (opt-in)
+
+A guest's memory under KytyPS5-Native is GEM BOs, mapped to the CPU with
+4 KiB PTEs. In a streaming open-world title ~4% of the guest's loads into it
+miss the L2 TLB, and those that also miss the caches take ~688 cycles against
+~455 with a TLB hit (IBS op sampling on a BC-250, 2026-12-03). Add a
+huge_fault handler that maps 2 MiB at once where the BO's pages are
+contiguous and aligned (TTM's pool allocates order-9/10 chunks), and keep the
+4 KiB prefault from crossing into the next 2 MiB. Never waits: a reserved or
+busy BO, or anything else that does not fit, falls back to the 4 KiB path.
+
+Off by default and experimental (one report of a crash on 7.4-rc5 with it
+on): amdgpu.bc250_huge_fault=1, on the command line or at runtime, turns it
+on for new faults. bc250_huge_fault_hits / _misses / _why count what it did;
+bc250_huge_zap drops all GEM CPU mappings (for an on/off A/B within one
+session: page tables left by 4 KiB faults stop a range going back to 2 MiB
+until it is remapped).
+
+Measured in a dense scene on 7.3.7, 2 MiB on vs off in the same session:
+L2 dTLB page walks ~27M/s to ~10M/s, guest frame 0.3 to 0.8 ms faster.
+
+[bc250-steamos-real-toolkit] Ported to linux-neptune-72 7.2.7 (Valve
+already carries its own amdgpu_vm_update_ctx / explicit-sync series, so
+upstream 0030/0031 are not needed and call sites use ctx->adev/ctx->vm).
+Upstream: MastaG/linux-cachyos-bc250 patches/linux-cachyos/0037-bc250-gem-huge-fault.patch
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+index 1e0ca90..72b2683 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+@@ -132,6 +132,10 @@ module_param_named(bc250_fault_prefault, amdgpu_bc250_fault_prefault, uint, 0644
+ MODULE_PARM_DESC(bc250_fault_prefault,
+ 		 "Pages one CPU fault on a GEM mapping maps (1-512, default 16 = TTM's; 512 maps 2 MiB, experimental)");
+ 
++#ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
++static bool amdgpu_bc250_huge_fault; /* defined with its parameter below */
++#endif
++
+ static vm_fault_t amdgpu_gem_fault(struct vm_fault *vmf)
+ {
+ 	struct ttm_buffer_object *bo = vmf->vma->vm_private_data;
+@@ -150,8 +154,18 @@ static vm_fault_t amdgpu_gem_fault(struct vm_fault *vmf)
+ 			goto unlock;
+ 		}
+ 
+-		ret = ttm_bo_vm_fault_reserved(vmf, vmf->vma->vm_page_prot,
+-					       clamp(READ_ONCE(amdgpu_bc250_fault_prefault), 1U, 512U));
++		unsigned int num = clamp(READ_ONCE(amdgpu_bc250_fault_prefault), 1U, 512U);
++
++#ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
++		/*
++		 * Stop at the next 2 MiB: prefaulted PTEs there would give that
++		 * range a page table and rule out a 2 MiB entry for it.
++		 */
++		if (READ_ONCE(amdgpu_bc250_huge_fault))
++			num = min_t(unsigned int, num,
++				    (PMD_SIZE - (vmf->address & ~PMD_MASK)) >> PAGE_SHIFT);
++#endif
++		ret = ttm_bo_vm_fault_reserved(vmf, vmf->vma->vm_page_prot, num);
+ 
+ 		drm_dev_exit(idx);
+ 	} else {
+@@ -165,8 +179,165 @@ unlock:
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
++/*
++ * BC-250: map a GEM BO to the CPU with 2 MiB page-table entries where it can be.
++ * A guest's memory is GEM BOs here, and with 4 KiB PTEs a load into it that misses
++ * the L2 TLB walks the page tables: ~4% of a streaming title's guest loads, each
++ * ~230 cycles slower (IBS sampling, 2026-12-03). The console maps the same memory
++ * with large pages. A 2 MiB entry is used when the whole aligned 2 MiB of address
++ * space lies in the VMA and in the BO, the BO is cached system memory, populated
++ * and idle, and its 512 pages there are physically contiguous and 2 MiB aligned
++ * (TTM's pool hands out order-9/10 chunks). Anything else falls back to the 4 KiB
++ * path. Never waits: a BO that is reserved or busy falls back too.
++ * Off by default (experimental): amdgpu.bc250_huge_fault=1, at boot or at runtime,
++ * turns it on for new faults;
++ * bc250_huge_fault_hits / _misses count 2 MiB mappings made and declined.
++ */
++static bool amdgpu_bc250_huge_fault;
++module_param_named(bc250_huge_fault, amdgpu_bc250_huge_fault, bool, 0644);
++MODULE_PARM_DESC(bc250_huge_fault,
++		 "Map cached GTT BOs to the CPU with 2 MiB entries where aligned and contiguous (N = off, the default; experimental)");
++static unsigned long amdgpu_bc250_huge_fault_hits;
++module_param_named(bc250_huge_fault_hits, amdgpu_bc250_huge_fault_hits, ulong, 0444);
++MODULE_PARM_DESC(bc250_huge_fault_hits, "2 MiB CPU mappings of GEM BOs made (statistics)");
++static unsigned long amdgpu_bc250_huge_fault_misses;
++module_param_named(bc250_huge_fault_misses, amdgpu_bc250_huge_fault_misses, ulong, 0444);
++MODULE_PARM_DESC(bc250_huge_fault_misses, "2 MiB CPU mappings of GEM BOs declined, 4 KiB used (statistics)");
++/* Why 2 MiB was declined: [0] the aligned 2 MiB is not all in the VMA, [1] the BO was reserved by
++ * someone else, [2] not populated / not cached system memory / busy / other protection, [3] the BO
++ * offset there is not a multiple of 2 MiB (VA and BO offset not congruent), [4] the pages are not
++ * physically contiguous and aligned. */
++static unsigned long amdgpu_bc250_huge_fault_why[5];
++static int amdgpu_bc250_huge_why_n = 5;
++module_param_array_named(bc250_huge_fault_why, amdgpu_bc250_huge_fault_why, ulong, &amdgpu_bc250_huge_why_n, 0444);
++MODULE_PARM_DESC(bc250_huge_fault_why,
++		 "2 MiB declined because: outside VMA, BO reserved, BO state, offset not congruent, pages not contiguous");
++#define BC250_HUGE_WHY(i) WRITE_ONCE(amdgpu_bc250_huge_fault_why[i], amdgpu_bc250_huge_fault_why[i] + 1)
++
++/* The device whose GEM mappings bc250_huge_zap drops (the BC-250 has one). */
++static struct drm_device *amdgpu_bc250_huge_ddev;
++
++/*
++ * Writing 1 drops every CPU mapping of every GEM BO of the device, as TTM does when it moves a BO:
++ * the next access faults it back in, with 2 MiB or 4 KiB entries as bc250_huge_fault says then. For
++ * an A/B of bc250_huge_fault in one session. Costs a burst of refaults.
++ */
++static int amdgpu_bc250_huge_zap_set(const char *val, struct kernel_param const *kp)
++{
++	struct drm_device *ddev = READ_ONCE(amdgpu_bc250_huge_ddev);
++	bool on;
++	int r = kstrtobool(val, &on);
++
++	if (r)
++		return r;
++	if (on && ddev && ddev->anon_inode)
++		unmap_mapping_range(ddev->anon_inode->i_mapping, 0, 0, 1);
++	return 0;
++}
++static const struct kernel_param_ops amdgpu_bc250_huge_zap_ops = {
++	.set = amdgpu_bc250_huge_zap_set,
++};
++module_param_cb(bc250_huge_zap, &amdgpu_bc250_huge_zap_ops, NULL, 0200);
++MODULE_PARM_DESC(bc250_huge_zap, "Write 1: drop all CPU mappings of GEM BOs so they refault (A/B of bc250_huge_fault)");
++
++/* Under the BO's reservation. VM_FAULT_FALLBACK unless a 2 MiB entry fits. */
++static vm_fault_t amdgpu_gem_huge_fault_reserved(struct vm_fault *vmf,
++						 struct ttm_buffer_object *bo)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	unsigned long haddr = vmf->address & PMD_MASK;
++	struct ttm_tt *ttm = bo->ttm;
++	unsigned long page_offset, pfn, i;
++
++	if (haddr < vma->vm_start || haddr + PMD_SIZE > vma->vm_end) {
++		BC250_HUGE_WHY(0);
++		return VM_FAULT_FALLBACK;
++	}
++	if (!bo->resource || bo->resource->bus.is_iomem ||
++	    !ttm || !ttm_tt_is_populated(ttm) || ttm->caching != ttm_cached ||
++	    !dma_resv_test_signaled(bo->base.resv, DMA_RESV_USAGE_KERNEL)) {
++		BC250_HUGE_WHY(2);
++		return VM_FAULT_FALLBACK;
++	}
++	/* What the 4 KiB path would map with must be what the VMA maps with. */
++	if (pgprot_val(ttm_io_prot(bo, bo->resource, vma->vm_page_prot)) !=
++	    pgprot_val(vma->vm_page_prot)) {
++		BC250_HUGE_WHY(2);
++		return VM_FAULT_FALLBACK;
++	}
++
++	page_offset = linear_page_index(vma, haddr) -
++		drm_vma_node_start(&bo->base.vma_node);
++	if (!IS_ALIGNED(page_offset, HPAGE_PMD_NR)) {
++		BC250_HUGE_WHY(3);
++		return VM_FAULT_FALLBACK;
++	}
++	if (page_offset + HPAGE_PMD_NR > ttm->num_pages ||
++	    page_offset + HPAGE_PMD_NR > PFN_UP(bo->base.size)) {
++		BC250_HUGE_WHY(0);
++		return VM_FAULT_FALLBACK;
++	}
++	if (!ttm->pages[page_offset]) {
++		BC250_HUGE_WHY(2);
++		return VM_FAULT_FALLBACK;
++	}
++	pfn = page_to_pfn(ttm->pages[page_offset]);
++	if (!IS_ALIGNED(pfn, HPAGE_PMD_NR)) {
++		BC250_HUGE_WHY(4);
++		return VM_FAULT_FALLBACK;
++	}
++	for (i = 1; i < HPAGE_PMD_NR; i++) {
++		struct page *page = ttm->pages[page_offset + i];
++
++		if (!page || page_to_pfn(page) != pfn + i) {
++			BC250_HUGE_WHY(4);
++			return VM_FAULT_FALLBACK;
++		}
++	}
++
++	return vmf_insert_pfn_pmd(vmf, pfn, vmf->flags & FAULT_FLAG_WRITE);
++}
++
++static vm_fault_t amdgpu_gem_huge_fault(struct vm_fault *vmf, unsigned int order)
++{
++	struct ttm_buffer_object *bo = vmf->vma->vm_private_data;
++	struct drm_device *ddev = bo->base.dev;
++	vm_fault_t ret = VM_FAULT_FALLBACK;
++	int idx;
++
++	if (order != PMD_ORDER)
++		return VM_FAULT_FALLBACK;
++	if (!READ_ONCE(amdgpu_bc250_huge_ddev))
++		WRITE_ONCE(amdgpu_bc250_huge_ddev, ddev);
++	if (!READ_ONCE(amdgpu_bc250_huge_fault))
++		return VM_FAULT_FALLBACK;
++	/* Never waits: a BO reserved by a CS / GEM_VA falls back to the 4 KiB path. */
++	if (!dma_resv_trylock(bo->base.resv)) {
++		BC250_HUGE_WHY(1);
++		goto out;
++	}
++	ret = VM_FAULT_FALLBACK;
++	if (drm_dev_enter(ddev, &idx)) {
++		if (!amdgpu_bo_fault_reserve_notify(bo))
++			ret = amdgpu_gem_huge_fault_reserved(vmf, bo);
++		drm_dev_exit(idx);
++	}
++	dma_resv_unlock(bo->base.resv);
++out:
++	if (ret & VM_FAULT_FALLBACK)
++		WRITE_ONCE(amdgpu_bc250_huge_fault_misses, amdgpu_bc250_huge_fault_misses + 1);
++	else if (ret == VM_FAULT_NOPAGE)
++		WRITE_ONCE(amdgpu_bc250_huge_fault_hits, amdgpu_bc250_huge_fault_hits + 1);
++	return ret;
++}
++#endif
++
+ static const struct vm_operations_struct amdgpu_gem_vm_ops = {
+ 	.fault = amdgpu_gem_fault,
++#ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
++	.huge_fault = amdgpu_gem_huge_fault,
++#endif
+ 	.open = ttm_bo_vm_open,
+ 	.close = ttm_bo_vm_close,
+ 	.access = ttm_bo_vm_access

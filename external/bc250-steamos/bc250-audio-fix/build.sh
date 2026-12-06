@@ -357,6 +357,13 @@ fi
 if [ "$WITH_GFX1013" = 1 ]; then
     git --git-dir="$PARKED" --work-tree="$TREE" checkout -f -- \
         drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c \
+        drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c \
+        drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.h \
+        drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c \
+        drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h \
+        drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c \
+        drivers/gpu/drm/amd/amdgpu/amdgpu_vm_sdma.c \
+        include/uapi/drm/amdgpu_drm.h \
         drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c \
         drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c \
         drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.c \
@@ -491,6 +498,25 @@ GFX1013_PATCHES=(
     "$KFD_EOP_PATCH"
     "$HERE/0009-bc250-mtype-rw-c-rw-s.patch"
 )
+# MastaG linux-cachyos-bc250 0032-0038 + 0040 (KytyPS5-Native streaming:
+# deferred TLB flush, partial-unmap/huge-PDE remainders, live VM flush,
+# prefault/huge-fault knobs), ported to Valve 7.2.7's amdgpu_vm_update_ctx.
+# All opt-in or auto-detected by Kyty via /sys/module/amdgpu/parameters
+# markers; inert for everything else. Ported/verified against 7.2.7 only.
+case "$BASE" in
+    7.2.7|7.2.7-*)
+        GFX1013_PATCHES+=(
+            "$HERE/0010-bc250-gem-va-defer-tlb-flush.patch"
+            "$HERE/0011-amdgpu-vm-keep-partial-unmap-remainders.patch"
+            "$HERE/0012-bc250-gem-fault-prefault.patch"
+            "$HERE/0013-amdgpu-vm-clear-freed-runs.patch"
+            "$HERE/0014-bc250-vm-live-flush.patch"
+            "$HERE/0015-bc250-gem-huge-fault.patch"
+            "$HERE/0016-bc250-vm-live-flush-ack.patch"
+            "$HERE/0017-amdgpu-vm-keep-huge-remainder.patch"
+        ) ;;
+    *)  echo "note: Kyty VM patches 0010-0017 are 7.2.7-only; skipped on $BASE" ;;
+esac
 if [ "$WITH_GFX1013" = 1 ]; then
     for p in "${GFX1013_PATCHES[@]}"; do
         if patch -p1 -R --dry-run --fuzz=3 -s -f < "$p" >/dev/null 2>&1; then
@@ -504,7 +530,9 @@ if [ "$WITH_GFX1013" = 1 ]; then
     done
 else
     # Ensure GFX1013 patches are not present from a previous --gfx1013 build
-    for p in "${GFX1013_PATCHES[@]}"; do
+    # (reverse order: later patches anchor on earlier ones)
+    for (( i=${#GFX1013_PATCHES[@]}-1; i>=0; i-- )); do
+        p=${GFX1013_PATCHES[i]}
         if patch -p1 -R --dry-run --fuzz=3 -s -f < "$p" >/dev/null 2>&1; then
             patch -p1 -R --fuzz=3 -s < "$p"
             echo "$(basename "$p") REVERSED (leftover from a previous --gfx1013 build)"
