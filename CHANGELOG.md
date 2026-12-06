@@ -7,6 +7,51 @@ before the toolkit adopted numbered releases.
 
 🇧🇷 Prefere português? Leia o [CHANGELOG.pt-br.md](./CHANGELOG.pt-br.md).
 
+## v1.13.0 — 2026-12-06
+
+> 🛑 **Do not update to SteamOS 3.10 Preview (kernel 7.3.x).** Games stall for
+> 5–25 s on every 7.3 kernel tested, even with Valve's stock driver and none of
+> the toolkit's tweaks. Stay on the **Beta channel (SteamOS 3.9, kernel 7.2.x)**.
+> The README explains how to go back if you already updated.
+
+**Fixes — "Combined fix build/install failed" (issues #50, #52, #57, #59, #60, #61, #63):**
+
+- **`GLIBC_2.44 not found` while building the kernel module** — the build
+  pulled its tools (Python, pahole, …) from Valve's rolling `*-main` repos,
+  which moved to glibc 2.44 (SteamOS 3.10) and broke builds on 3.9. The build
+  deps now come from the repos of the SteamOS release you are running
+  (`core-3.9`, …), and the cache is rebuilt automatically after a SteamOS
+  update or slot switch. This was the cause of most of the reports.
+- **Kernel `7.2.15-valve1-nofrl`** — the matching headers package wasn't found
+  (Valve names it `7.2.15.valve1nofrl`), which forced a full kernel build that
+  then failed. The toolkit now finds it.
+- **Kernel 7.3.x is blocked with a clear message** instead of failing deep in
+  the build (Combined Fix, Audio, GFX1013, DS5 bridge). Testers can override
+  with `BC250_ALLOW_KERNEL_73=1`. Answers #58, #59.
+
+**Other fixes:**
+
+- **Install All no longer hangs on the GPU governor**, and applying a
+  performance profile no longer fails with "A dependency job … failed": the
+  governor's new udev rule only activates at boot, so the config is saved and
+  the governor starts after the reboot.
+- **Install All no longer marks "Validating Core Unlock" as failed** before the
+  reboot that brings up the extra cores.
+
+**Emulators:**
+
+- **KytyPS5 now uses MastaG's `KytyPS5-Native` (bc250 nightlies)** — asset
+  streaming, Steam shortcuts with artwork (new "Sync PS5 games to Steam"
+  option, `~/Games/PS5`), DualSense, and a "KytyPS5 Status" page with the
+  upstream `--doctor`. The installer applies the kernel parameters Kyty needs
+  (`ttm.pages_limit`, async-compute `amdgpu` options — restored on revert),
+  installs the `kyty-lodhw` GPU helper, verifies the SHA-256, removes the old
+  beta, works when the GitHub API is rate-limited, and skips the download
+  when the current nightly is already installed (e.g. after a slot switch).
+
+**Docs:** README states the supported channel precisely (Beta / SteamOS 3.9 /
+kernel 7.2.x) and adds the kernel 7.3 section. Helps #56.
+
 ## v1.12.0 — 2026-11-13
 
 **Fixes (issue batch #41–#57):**

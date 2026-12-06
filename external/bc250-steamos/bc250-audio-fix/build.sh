@@ -148,48 +148,100 @@ if [ -f "$FULL_BUILD_REQUIRED" ]; then
     git --git-dir="$GITDIR" --work-tree="$TREE" checkout -qf "$FULLSHA"
 fi
 
-step "configure from the running kernel (runbook step 4)"
 cd "$TREE"
-# Clean stale kconfig artifacts — if the tree was previously built with a
-# different flex/bison, the generated .o files won't link (undefined refs to
-# zconf_fopen, yylineno, cur_filename, etc). Force regeneration.
-rm -f scripts/kconfig/*.o scripts/kconfig/conf \
-      scripts/kconfig/lexer.lex.c scripts/kconfig/parser.tab.[ch]
-zcat /proc/config.gz > .config.running
-cp .config.running .config
-make olddefconfig
-grep -q '^CONFIG_SCHED_CLASS_EXT=y' .config \
-    || die "CONFIG_SCHED_CLASS_EXT lost in olddefconfig — pahole/BTF problem (see README): refusing to build an ABI-incompatible module"
-echo "CONFIG_SCHED_CLASS_EXT=y survived olddefconfig"
-
-step "pin the release string (runbook step 5a)"
 BASE=$(make -s kernelversion)
 [[ "$REL" == "$BASE"* ]] || die "running kernel '$REL' does not start with tree version '$BASE' — wrong source tree"
-MIDDLE=${REL#"$BASE"}       # e.g. -1-neptune-616-g<sha>
-MIDDLE=${MIDDLE%-g"$SHA"}   # e.g. -1-neptune-616
-rm -f localversion.10-pkgrel localversion.20-pkgname
-if [[ "$MIDDLE" == *-neptune-616 ]]; then
-    # match the Arch packaging's file split (cosmetic — setlocalversion just
-    # concatenates localversion* in lexical order)
-    echo "${MIDDLE%-neptune-616}" > localversion.10-pkgrel
-    echo "-neptune-616"           > localversion.20-pkgname
-elif [ -n "$MIDDLE" ]; then
-    echo "$MIDDLE" > localversion.10-pkgrel
-fi
-KREL=$(make -s kernelrelease)
-[ "$KREL" = "$REL" ] || die "kernelrelease '$KREL' != running '$REL' — localversion pinning failed"
-echo "kernelrelease matches: $KREL"
 
-step "Module.symvers (runbook step 6)"
-if [ -f "$FULL_BUILD_REQUIRED" ]; then
-    CONFIG_DRIFT=$(scripts/diffconfig .config.running .config) \
-        || die "could not compare the running and prepared kernel configs"
-    [ -z "$CONFIG_DRIFT" ] \
-        || die "olddefconfig changed the running kernel configuration; refusing an ABI-uncertain full build: $CONFIG_DRIFT"
+# Valve's 7.3 kernels enable Rust (CONFIG_RUST=y). Without the exact rustc,
+# `make olddefconfig` silently DROPS every Rust option, so the module would be
+# built against a configuration that differs from the running kernel
+# (CONFIG_MODVERSIONS is off there, so nothing would catch it at load time).
+# Build against Valve's prepared Kbuild headers instead — the same approach
+# keyboardspecialist/bc250-steamos took in v0.40.2. The patched amdgpu source
+# from $TREE is compiled as an external module (M=) inside that headers tree.
+HDR_DIR=
+KBUILD_TREE=$TREE
+# 7.2 kernels keep the proven olddefconfig path below; only 7.3+ uses the
+# headers path. (grep -c, not -q: under pipefail an early grep exit SIGPIPEs
+# zcat and the test would fail at random.)
+if [[ "$REL" =~ ^7\.([0-9]+)\. ]] && (( BASH_REMATCH[1] >= 3 )) \
+    && [ "$(zcat /proc/config.gz | grep -cx 'CONFIG_RUST=y')" = 1 ] \
+    && [ "$PREPARE_ONLY" = 0 ] && [ ! -f "$FULL_BUILD_REQUIRED" ]; then
+    step "prepare exact Valve Kbuild headers (Rust-enabled kernel — no olddefconfig)"
+    [[ "$REL" =~ ^(.+)-([^-]+)-neptune-([0-9]+)-g[0-9a-f]+$ ]] \
+        || die "cannot derive the headers package name from $REL"
+    PKGVER=${BASH_REMATCH[1]//-/.}
+    HDRPKG=linux-neptune-${BASH_REMATCH[3]}-headers-$PKGVER-${BASH_REMATCH[2]}-x86_64.pkg.tar.zst
+    MEMBER=usr/lib/modules/$REL/build
+    if [ ! -f "$HERE/$HDRPKG" ]; then   # 7.2.15-valve1-nofrl -> 7.2.15.valve1nofrl
+        PKGVER=${BASH_REMATCH[1]/-/.}; PKGVER=${PKGVER//-/}
+        HDRPKG=linux-neptune-${BASH_REMATCH[3]}-headers-$PKGVER-${BASH_REMATCH[2]}-x86_64.pkg.tar.zst
+    fi
+    [ -f "$HERE/$HDRPKG" ] || die "missing $HDRPKG — run fetch-sources.sh first"
+    HDR_DIR=$(mktemp -d)
+    trap 'rm -rf "$HDR_DIR"' EXIT
+    tar --zstd -xf "$HERE/$HDRPKG" -C "$HDR_DIR" "$MEMBER" \
+        || die "could not extract the Kbuild headers from $HDRPKG"
+    KBUILD_TREE=$HDR_DIR/$MEMBER
+    [ "$(cat "$KBUILD_TREE/include/config/kernel.release")" = "$REL" ] \
+        || die "headers target a different kernel release"
+    zcat /proc/config.gz > "$HDR_DIR/running.config"
+    cmp -s "$HDR_DIR/running.config" "$KBUILD_TREE/.config" \
+        || die "headers .config differs from the running kernel"
+    cmp -s Module.symvers "$KBUILD_TREE/Module.symvers" \
+        || die "headers Module.symvers differs from the fetched symbol table"
+    grep -q '^#define CONFIG_SCHED_CLASS_EXT 1' "$KBUILD_TREE/include/generated/autoconf.h" \
+        || die "CONFIG_SCHED_CLASS_EXT missing from the headers' autoconf.h"
+    grep -qF "\"$REL\"" "$KBUILD_TREE/include/generated/utsrelease.h" \
+        || die "headers utsrelease.h does not carry $REL"
+    # amdgpu's trace headers resolve drivers/gpu/drm/amd relative to the Kbuild
+    # tree's include/trace/define_trace.h — point that path at the patched source.
+    mv "$KBUILD_TREE/drivers/gpu/drm/amd" "$HDR_DIR/amd-header-skeleton"
+    ln -s "$TREE/drivers/gpu/drm/amd" "$KBUILD_TREE/drivers/gpu/drm/amd"
+    CONFIG_HASH=$(sha256sum "$KBUILD_TREE/.config" | awk '{print $1}')
+    FINGERPRINT=$(printf '%s\n%s\n%s\n' "$REL" "$FULLSHA" "$CONFIG_HASH")
+    echo "exact kernel release, config and symbol table verified: $REL"
+else
+    step "configure from the running kernel (runbook step 4)"
+    # Clean stale kconfig artifacts — if the tree was previously built with a
+    # different flex/bison, the generated .o files won't link (undefined refs to
+    # zconf_fopen, yylineno, cur_filename, etc). Force regeneration.
+    rm -f scripts/kconfig/*.o scripts/kconfig/conf \
+          scripts/kconfig/lexer.lex.c scripts/kconfig/parser.tab.[ch]
+    zcat /proc/config.gz > .config.running
+    cp .config.running .config
+    make olddefconfig
+    grep -q '^CONFIG_SCHED_CLASS_EXT=y' .config \
+        || die "CONFIG_SCHED_CLASS_EXT lost in olddefconfig — pahole/BTF problem (see README): refusing to build an ABI-incompatible module"
+    echo "CONFIG_SCHED_CLASS_EXT=y survived olddefconfig"
+
+    step "pin the release string (runbook step 5a)"
+    MIDDLE=${REL#"$BASE"}       # e.g. -1-neptune-616-g<sha>
+    MIDDLE=${MIDDLE%-g"$SHA"}   # e.g. -1-neptune-616
+    rm -f localversion.10-pkgrel localversion.20-pkgname
+    if [[ "$MIDDLE" == *-neptune-616 ]]; then
+        # match the Arch packaging's file split (cosmetic — setlocalversion just
+        # concatenates localversion* in lexical order)
+        echo "${MIDDLE%-neptune-616}" > localversion.10-pkgrel
+        echo "-neptune-616"           > localversion.20-pkgname
+    elif [ -n "$MIDDLE" ]; then
+        echo "$MIDDLE" > localversion.10-pkgrel
+    fi
+    KREL=$(make -s kernelrelease)
+    [ "$KREL" = "$REL" ] || die "kernelrelease '$KREL' != running '$REL' — localversion pinning failed"
+    echo "kernelrelease matches: $KREL"
+
+    step "Module.symvers (runbook step 6)"
+    if [ -f "$FULL_BUILD_REQUIRED" ]; then
+        CONFIG_DRIFT=$(scripts/diffconfig .config.running .config) \
+            || die "could not compare the running and prepared kernel configs"
+        [ -z "$CONFIG_DRIFT" ] \
+            || die "olddefconfig changed the running kernel configuration; refusing an ABI-uncertain full build: $CONFIG_DRIFT"
+    fi
+    rm -f .config.running
+    CONFIG_HASH=$(sha256sum .config | awk '{print $1}')
+    FINGERPRINT=$(printf '%s\n%s\n%s\n' "$REL" "$FULLSHA" "$CONFIG_HASH")
 fi
-rm -f .config.running
-CONFIG_HASH=$(sha256sum .config | awk '{print $1}')
-FINGERPRINT=$(printf '%s\n%s\n%s\n' "$REL" "$FULLSHA" "$CONFIG_HASH")
 
 verify_symvers() {
     [ -s Module.symvers ] || return 1
@@ -350,7 +402,7 @@ if [ "$WITH_AUDIO" = 1 ]; then
     if [ "$NO_TELEMETRY" = 1 ]; then
         step "skipping Cyan Skillfish telemetry+cache patch (--no-telemetry requested)"
         case "$BASE" in
-            7.2.*)  METRICS_PATCH=$HERE/bc250-cyan-skillfish-telemetry-cache-7.2.patch ;;
+            7.2.*|7.3.*)  METRICS_PATCH=$HERE/bc250-cyan-skillfish-telemetry-cache-7.2.patch ;;
             *)      METRICS_PATCH=$HERE/bc250-cyan-skillfish-telemetry-cache.patch ;;
         esac
         if patch -p1 -R --dry-run --fuzz=3 -s -f < "$METRICS_PATCH" >/dev/null 2>&1; then
@@ -360,7 +412,7 @@ if [ "$WITH_AUDIO" = 1 ]; then
     else
         step "apply Cyan Skillfish consolidated telemetry + cache patch"
         case "$BASE" in
-            7.2.*)  METRICS_PATCH=$HERE/bc250-cyan-skillfish-telemetry-cache-7.2.patch ;;
+            7.2.*|7.3.*)  METRICS_PATCH=$HERE/bc250-cyan-skillfish-telemetry-cache-7.2.patch ;;
             *)      METRICS_PATCH=$HERE/bc250-cyan-skillfish-telemetry-cache.patch ;;
         esac
 
@@ -416,6 +468,14 @@ step "GFX1013 compute queue fix patches (async compute support)"
 # preventing soft lockups under sustained compute workloads. The vendored
 # valve-kernel tree does NOT include this fix, so it must be applied here.
 # Requires matching Mesa/RADV patches for full async compute functionality.
+#
+# The KFD EOP-events patch is our 7.2 port of MastaG's linux-cachyos-bc250
+# kernel-7.3 patch 0024; on a 7.3 tree the ported context drifted, so use his
+# original verbatim (verified to apply against linux-neptune 7.3.1-valve3).
+case "$BASE" in
+    7.3.*)  KFD_EOP_PATCH=$HERE/mastag/kernel-7.3/0024-bc250-kfd-eop-events.patch ;;
+    *)      KFD_EOP_PATCH=$HERE/0008-bc250-kfd-eop-events.patch ;;
+esac
 GFX1013_PATCHES=(
     "$HERE/0001-gfx1013-mmio-pasid-route.patch"
     "$HERE/0002-gfx1013-compute-gfxoff-guard.patch"
@@ -428,7 +488,7 @@ GFX1013_PATCHES=(
     "$HERE/0005-bc250-gmc-flush-type-knob.patch"
     "$HERE/0006-bc250-gmc-kfd-vmid-mmio-flush.patch"
     "$HERE/0007-bc250-gfx10-second-gfx-ring.patch"
-    "$HERE/0008-bc250-kfd-eop-events.patch"
+    "$KFD_EOP_PATCH"
     "$HERE/0009-bc250-mtype-rw-c-rw-s.patch"
 )
 if [ "$WITH_GFX1013" = 1 ]; then
@@ -674,6 +734,7 @@ else
     fi
 fi
 
+if [ -z "$HDR_DIR" ]; then
 step "modules_prepare + config re-verify (runbook step 7)"
 relax_libbpf_host_tool_werror
 make -j"$(nproc)" modules_prepare
@@ -682,16 +743,23 @@ grep -q '^#define CONFIG_SCHED_CLASS_EXT 1' include/generated/autoconf.h \
 grep -qF "\"$REL\"" include/generated/utsrelease.h \
     || die "utsrelease.h does not carry $REL — vermagic would be wrong"
 echo "autoconf.h and utsrelease.h verified"
+fi
+# In-tree build: plain M=; headers build: external module inside the Kbuild tree.
+if [ -n "$HDR_DIR" ]; then
+    KMAKE=(make -C "$KBUILD_TREE" M="$TREE/drivers/gpu/drm/amd/amdgpu")
+else
+    KMAKE=(make M=drivers/gpu/drm/amd/amdgpu)
+fi
 
 step "build amdgpu (runbook step 7)"
 # unconditional clean: syncconfig can regenerate auto.conf without touching
 # the include/config/ stamp files, so stale objects would NOT rebuild (README)
-make M=drivers/gpu/drm/amd/amdgpu clean
+"${KMAKE[@]}" clean
 JOBS=$(nproc)
-if ! make -j"$JOBS" M=drivers/gpu/drm/amd/amdgpu modules 2>&1; then
+if ! "${KMAKE[@]}" -j"$JOBS" modules 2>&1; then
     echo "==> build failed with -j$JOBS; retrying with -j1 (GCC 15.x ICE workaround)"
-    make M=drivers/gpu/drm/amd/amdgpu clean
-    if ! make -j1 M=drivers/gpu/drm/amd/amdgpu modules 2>&1; then
+    "${KMAKE[@]}" clean
+    if ! "${KMAKE[@]}" -j1 modules 2>&1; then
         die "amdgpu module build failed even with -j1 — see GCC bug: pop_scope/pop_file_scope ICE"
     fi
     echo "==> build succeeded with -j1 after retry"
@@ -701,7 +769,7 @@ KO=drivers/gpu/drm/amd/amdgpu/amdgpu.ko
 
 step "package + verify (runbook step 8)"
 OUT=$(mktemp -d)
-trap 'rm -rf "$OUT"' EXIT
+trap 'rm -rf "$OUT" ${HDR_DIR:+"$HDR_DIR"}' EXIT
 cp "$KO" "$OUT/amdgpu.ko"
 strip --strip-debug "$OUT/amdgpu.ko"
 zstd -19 -q -f "$OUT/amdgpu.ko" -o "$OUT/amdgpu.ko.zst"

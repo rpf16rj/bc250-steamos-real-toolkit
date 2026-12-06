@@ -1,6 +1,8 @@
 # BC-250 SteamOS Real Toolkit
 
-> 🧪 **SteamOS version requirement:** This toolkit only tracks the latest **SteamOS Beta/Preview** channel — currently kernel `7.2.7-valve2-2-neptune-72` (tested on `7.2.4`–`7.2.7`). It is **not compatible with stable SteamOS 3.8**: the kernel patches are version-specific and won't build or install on older kernels. Make sure your system is on the Beta/Preview channel before installing.
+> 🧪 **SteamOS version requirement:** This toolkit tracks the **SteamOS Beta channel (SteamOS 3.9, kernel `7.2.x`)** — tested on `7.2.4`–`7.2.7` (`7.2.7-valve2-2-neptune-72` is the reference kernel). It is **not compatible with stable SteamOS 3.8** (kernel 6.18): the kernel patches are version-specific and won't build or install on older kernels.
+
+> 🛑 **Do NOT update to SteamOS 3.10 Preview (kernel `7.3.x`).** On the BC-250, games stall/freeze for 5–25 seconds at a time on every 7.3 kernel tested (`7.3.1-valve3` and `7.3.5-valve1`) — even with Valve's stock driver and none of the toolkit's tweaks. The toolkit refuses to build its kernel modules on 7.3 until this is solved. If you already updated, see [SteamOS 3.10 Preview / kernel 7.3 not supported](#steamos-310-preview--kernel-73-not-supported).
 
 > ⚠️ **Disclaimer:** This toolkit changes low-level system settings (bootloader, kernel modules, power and overclock profiles) on unofficial BC-250 hardware. Use it at your own risk — the author and contributors are not responsible for any damage, data loss, or hardware failure. Always make sure your PSU, cabling, and cooling can handle overclocked profiles before applying them, and keep backups when possible.
 
@@ -68,7 +70,8 @@ A friendly, menu-driven toolkit for the AMD BC-250 (Cyan Skillfish / GFX1013) bo
 
 ## Compatible System
 
-- Real SteamOS on the **Beta/Preview channel** — kernel `7.2.x` (`linux-neptune-72`; tested on SteamOS 3.10, kernels `7.2.4` and `7.2.7`)
+- Real SteamOS on the **Beta channel** — SteamOS 3.9, kernel `7.2.x` (`linux-neptune-72`; tested on kernels `7.2.4` and `7.2.7`; `7.2.15-valve1-nofrl` is expected to work but untested)
+- ❌ **Not** SteamOS 3.10 Preview (kernel `7.3.x`) — see below
 - AMD BC-250 board
 - Root access and an internet connection
 
@@ -76,21 +79,40 @@ A friendly, menu-driven toolkit for the AMD BC-250 (Cyan Skillfish / GFX1013) bo
 
 ## Updating SteamOS to kernel 7.2
 
-The toolkit's kernel patches are built for Valve's `linux-neptune-72` tree (kernel `7.2.x`), which SteamOS delivers on the **Beta/Preview** channel. If you're on stable (`6.18.x`), switch channels and update:
+The toolkit's kernel patches are built for Valve's `linux-neptune-72` tree (kernel `7.2.x`), which SteamOS delivers on the **Beta** channel (SteamOS 3.9). If you're on stable (`6.18.x`), switch channels and update:
 
 **Game Mode:**
-`Settings → System → System Update Channel` → select **Preview** (or **Beta**) → `Check For Updates` → `Apply` → restart.
+`Settings → System → System Update Channel` → select **Beta** (not Preview) → `Check For Updates` → `Apply` → restart.
 
 **Desktop Mode (Konsole):**
 
 ```bash
-sudo steamos-select-branch preview   # or: beta
+sudo steamos-select-branch beta      # NOT preview — Preview is SteamOS 3.10 / kernel 7.3
 sudo steamos-update                  # downloads and stages the update
 # reboot, then verify:
 uname -r   # should print 7.2.x-...-neptune-72-...
 ```
 
 After updating, run **Install All** again — every component re-applies itself for the new kernel.
+
+## SteamOS 3.10 Preview / kernel 7.3 not supported
+
+SteamOS 3.10 Preview ships kernel `7.3.x` (`linux-neptune-73`). On the BC-250 it causes **5–25 second stalls/freezes in games**. This was reproduced on `7.3.1-valve3` and `7.3.5-valve1` with Valve's stock `amdgpu`, without the toolkit's GRUB parameters, CPU/GPU governors, zram/zswap tuning, CEC daemon or Valve's new `dmemcg-booster` — so it is not caused by the toolkit, and it is still under investigation (prime suspect: the reworked sparse/PRT memory code in Valve's 7.3 `amdgpu`). Until it is solved:
+
+- The toolkit **blocks its kernel-module builds** (Combined Fix, Audio, GFX1013, DS5 bridge) on 7.3 with a clear message. Testers can override with `BC250_ALLOW_KERNEL_73=1`.
+- **Stay on the Beta channel** (SteamOS 3.9, kernel `7.2.x`).
+
+**Already on 3.10 Preview? Go back:**
+
+SteamOS keeps the previous version in its other A/B slot. If that slot is still SteamOS 3.9, boot back into it:
+
+```bash
+sudo steamos-bootconf set-mode reboot-other && sudo reboot
+# after the reboot:
+uname -r   # should print 7.2.x-...-neptune-72-...
+```
+
+Otherwise switch the channel to **Beta** (`sudo steamos-select-branch beta`) and apply the update it offers. Then run **Install All** again: `/etc` and `/var` are per-slot, so kernel parameters and services must be re-applied (your `/home` — games, emulators, downloads — is shared and kept).
 
 ## Quick Start
 

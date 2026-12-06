@@ -42,7 +42,10 @@ DEP_PKGS=(pahole bc libelf openssl zlib glibc linux-api-headers bison flex cpio 
 # so for these two packages only usr/include is extracted — pulling glibc's
 # usr/lib into deps/ would shadow the system libc via LD_LIBRARY_PATH.
 HEADERS_ONLY_PKGS=(glibc linux-api-headers)
-DEP_REPOS=(extra-main core-main)
+# Use the repos of the running SteamOS release (core-3.9, …): the rolling
+# *-main repos move ahead (python built for glibc 2.44 broke 3.9 builds).
+OS_BRANCH=$(sed -n 's/^\[core-\(.*\)\]$/\1/p' /etc/pacman.conf 2>/dev/null | head -1)
+DEP_REPOS=(extra-"${OS_BRANCH:-main}" core-"${OS_BRANCH:-main}")
 
 die()  { echo "FATAL: $*" >&2; exit 1; }
 step() { echo; echo "==> $*"; }
@@ -67,6 +70,13 @@ PKGREL=${MID##*-}
 KVER=${MID%-"$PKGREL"}
 PKGVER=${KVER//-/.}   # Arch pkgver can't hold hyphens: 6.16.12-valve24.2 -> 6.16.12.valve24.2
 HDRPKG=linux-neptune-$FLAVOR-headers-$PKGVER-$PKGREL-x86_64.pkg.tar.zst
+# Valve doesn't map every hyphen to a dot: 7.2.15-valve1-nofrl ships as
+# pkgver 7.2.15.valve1nofrl (first hyphen -> dot, later ones dropped).
+PKGVER_ALT=${KVER/-/.}; PKGVER_ALT=${PKGVER_ALT//-/}
+HDRPKG_ALT=linux-neptune-$FLAVOR-headers-$PKGVER_ALT-$PKGREL-x86_64.pkg.tar.zst
+if [ "$HDRPKG_ALT" != "$HDRPKG" ] && [ -f "$HERE/$HDRPKG_ALT" ] && [ ! -f "$HERE/$HDRPKG" ]; then
+    HDRPKG=$HDRPKG_ALT
+fi
 echo "kernel:  $REL"
 echo "commit:  $SHA"
 echo "headers: $HDRPKG"
@@ -142,6 +152,13 @@ FULL_BUILD_REQUIRED=$TREE/.bc250-full-build-required
 MIRROR="$MIRROR" HDR_REPOS="${HDR_REPOS:-}" \
     bash "$HEADER_FETCHER" "$HDRPKG" "$HERE/$HDRPKG" && HEADER_STATUS=0 \
     || HEADER_STATUS=$?
+if [ "$HEADER_STATUS" = 3 ] && [ "$HDRPKG_ALT" != "$HDRPKG" ]; then
+    echo "trying the alternate package name: $HDRPKG_ALT"
+    MIRROR="$MIRROR" HDR_REPOS="${HDR_REPOS:-}" \
+        bash "$HEADER_FETCHER" "$HDRPKG_ALT" "$HERE/$HDRPKG_ALT" && HEADER_STATUS=0 \
+        || HEADER_STATUS=$?
+    [ "$HEADER_STATUS" = 0 ] && HDRPKG=$HDRPKG_ALT
+fi
 if [ "$HEADER_STATUS" = 0 ]; then
     MEMBER=usr/lib/modules/$REL/build/Module.symvers
     tar --zstd -xOf "$HERE/$HDRPKG" "$MEMBER" > "$TMPD/Module.symvers" \
@@ -160,7 +177,16 @@ fi
 
 step "build deps into deps/ (runbook step 2)"
 DEPS=$HERE/deps
+# deps/ lives in /home, shared by both A/B slots: packages extracted while
+# booted into another SteamOS release (e.g. 3.10 → glibc 2.44) break builds
+# on this one (python: GLIBC_2.44 not found). Key the cache to the OS build.
+DEPS_KEY="$(. /etc/os-release; echo "${VERSION_ID:-?}-${BUILD_ID:-?}") ${DEP_REPOS[*]}"
+if [ -d "$DEPS" ] && [ "$(cat "$DEPS/.os-key" 2>/dev/null)" != "$DEPS_KEY" ]; then
+    echo "deps/ was built for another SteamOS release — rebuilding"
+    rm -rf "$DEPS"
+fi
 mkdir -p "$DEPS"
+echo "$DEPS_KEY" > "$DEPS/.os-key"
 for repo in "${DEP_REPOS[@]}"; do
     curl -fsSL -o "$TMPD/$repo.db" "$MIRROR/$repo/os/x86_64/$repo.db" \
         || die "could not fetch package database for $repo"
