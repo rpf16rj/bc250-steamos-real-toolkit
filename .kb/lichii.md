@@ -1,6 +1,6 @@
 # Lichii BC-250 (eden-cli fork, Switch 2 recompilation)
 
-Install: toolkit menu 6 → option 4 runs upstream `bc250-install.sh` into
+Install: toolkit menu 6 → option 5 runs upstream `bc250-install.sh` into
 `~/Applications/lichii-bc250/` (wrapper `lichii-bc250`, package `lichii/`,
 `eden-cli` is a symlink to `usr/bin/eden-cli`).
 
@@ -17,7 +17,7 @@ Install: toolkit menu 6 → option 4 runs upstream `bc250-install.sh` into
 - **Folder dumps are NOT loadable via `-g <dir>`.** Loader errors
   "Failed to obtain loader" even for correct `exefs/`+`romfs/` layout.
   Point `-g` at `exefs/main.npdm` (or `exefs/main`) — dumps often nest
-  under `base/`, so resolve `*/exefs/main.npdm`. Option 5 auto-detects.
+  under `base/`, so resolve `*/exefs/main.npdm`. Option 6 auto-detects.
 - **NCA "keys for gen 0x14+..0x17+" errors are non-fatal noise** when
   they reference `registered/` firmware NCAs — a romfs/exefs loose dump
   is already decrypted and needs no keys to boot. Real key problems hit
@@ -38,7 +38,7 @@ Install: toolkit menu 6 → option 4 runs upstream `bc250-install.sh` into
   BC250 mesh split log lines appear; emulated "ReportUnsupportedMeshPipeline"
   survey spam stops).
 - **OoT env is harmful to other games**: VSYNC_HZ=30, SWAP_INTERVAL=2,
-  VI2_MAX_RESOLUTION_MODE=1 are OoT-specific. Option 5 now generates
+  VI2_MAX_RESOLUTION_MODE=1 are OoT-specific. Option 6 now generates
   per-game launchers (`lichii-<slug>`) + per-game ini (`<slug>.ini`):
   - `mkw`: safe knobs + 30 Hz trio (mkw_30fps recipe) + `mkw_30fps=true`
     in [Renderer] + `EDEN_NX2_MESH_ARENA_MIB=64` (mesh-heavy; default 16)

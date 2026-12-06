@@ -171,7 +171,10 @@ print_banner() {
     echo -e "  ${YELLOW}SteamOS updates may require reinstalling toolkit components. Check the toolkit status${RESET}"
     echo -e "  ${YELLOW}after every update, especially when using the Beta channel.${RESET}"
     echo ""
-    echo -e "  ${DIM}Compatible with SteamOS kernel ${MIN_KERNEL_MAJOR}.${MIN_KERNEL_MINOR}+ (current: $(uname -r))${RESET}"
+    echo -e "  ${DIM}Compatible with SteamOS kernel ${MIN_KERNEL_MAJOR}.${MIN_KERNEL_MINOR}.x — Beta channel, SteamOS 3.9 (current: $(uname -r))${RESET}"
+    if kernel_is_73plus; then
+        echo -e "  ${BOLD}${RED}⚠  Kernel 7.3.x (SteamOS 3.10 Preview) is NOT supported — games stall. Use the Beta channel (7.2.x).${RESET}"
+    fi
     echo ""
 }
 
@@ -1042,11 +1045,50 @@ gpu_governor_setup() {
         rm -rf "${gpu_unit}.d"
         systemctl daemon-reload || true
     fi
+    # v0.4.15+ unit BindsTo=dev-cyan_skillfish_gpu.device, created by its udev
+    # rule. A freshly installed rule only tags the render node at the next
+    # boot (we deliberately never re-trigger drm mid-session), so `enable
+    # --now` would block on the device job and then fail. Enable only, and
+    # let it start at boot.
+    if ! gpu_governor_device_ready; then
+        systemctl enable cyan-skillfish-governor-smu.service || {
+            fail_with_log "Failed to enable GPU governor service." "GPU Governor Setup — enable service"
+            return 1
+        }
+        print_success "GPU Governor enabled — it starts after the next REBOOT (new udev rule)."
+        return 0
+    fi
     systemctl enable --now cyan-skillfish-governor-smu.service || {
         fail_with_log "Failed to enable GPU governor service." "GPU Governor Setup — enable service"
         return 1
     }
     print_success "GPU Governor configuration applied successfully!"
+}
+
+# v0.4.15+ governor unit BindsTo=dev-cyan_skillfish_gpu.device, which only
+# exists once its udev rule has tagged the render node at boot (we never
+# re-trigger drm mid-session). Before that, a (re)start fails with
+# "A dependency job ... failed".
+gpu_governor_device_ready() {
+    [[ "$(systemctl show -p ActiveState --value dev-cyan_skillfish_gpu.device 2>/dev/null)" == active ]] && return 0
+    grep -qs 'BindsTo=dev-cyan_skillfish_gpu.device' \
+        /usr/lib/systemd/system/cyan-skillfish-governor-smu.service \
+        /etc/systemd/system/cyan-skillfish-governor-smu.service && return 1
+    return 0   # older unit without the device dependency
+}
+
+# Restart the GPU governor to pick up a new config, or defer to the next boot.
+gpu_governor_restart() {
+    if ! gpu_governor_device_ready; then
+        print_warning "GPU config saved — the governor starts with it after the next REBOOT (its udev rule is new)."
+        return 0
+    fi
+    systemctl restart "$GPU_SERVICE"
+    if systemctl is-active --quiet "$GPU_SERVICE"; then
+        print_success "${1:-GPU service is running with current config.}"
+    else
+        print_error "GPU service failed to start! Check: journalctl -u $GPU_SERVICE"
+    fi
 }
 
 GPU_GOVERNOR_VER="0.4.15"
@@ -2231,9 +2273,11 @@ validate_core_unlock() {
         print_info "CPU core unlock validated: ${thread_count} threads detected (expected >12 for 8c/16t)"
         return 0
     else
-        print_warning "CPU core unlock validation: only ${thread_count} threads detected (expected >12 for 8c/16t)"
-        print_warning "This may indicate the core unlock did not take effect or requires a cold reboot"
-        return 1  # Warning only, don't fail the entire process
+        # Install All runs this right after applying the unlock — the extra
+        # cores only appear after the reboot, so this is informational.
+        print_warning "CPU core unlock: ${thread_count} threads now — the extra cores appear after the REBOOT at the end of Install All."
+        print_info "If still 12 threads after rebooting, do a full power-off (cold boot) once."
+        return 0
     fi
 }
 
@@ -2951,6 +2995,10 @@ bc250_headers_pkg_name() {
     kver="${mid%-"$pkgrel"}"
     pkgver="${kver//-/.}"
     echo "linux-neptune-$flavor-headers-$pkgver-$pkgrel-x86_64.pkg.tar.zst"
+    # Valve maps only the first hyphen: 7.2.15-valve1-nofrl -> 7.2.15.valve1nofrl
+    local alt="${kver/-/.}"; alt="${alt//-/}"
+    [[ "$alt" != "$pkgver" ]] && echo "linux-neptune-$flavor-headers-$alt-$pkgrel-x86_64.pkg.tar.zst"
+    return 0
 }
 
 # Downloads $1 (a headers package filename) to $2 (destination path), trying
@@ -2985,10 +3033,13 @@ bc250_fetch_headers_pkg() {
 # check skips re-downloading it.
 audio_fix_prefetch_headers() {
     local fix_dir="$1" hdrpkg
-    hdrpkg=$(bc250_headers_pkg_name) || return 0
-    [[ -f "$fix_dir/$hdrpkg" ]] && return 0
-    bc250_fetch_headers_pkg "$hdrpkg" "$fix_dir/$hdrpkg" \
-        || print_info "Could not pre-stage the headers package from any known repo channel; letting fetch-sources.sh try (and report) on its own."
+    while IFS= read -r hdrpkg; do
+        [[ -f "$fix_dir/$hdrpkg" ]] && return 0
+    done < <(bc250_headers_pkg_name)
+    while IFS= read -r hdrpkg; do
+        bc250_fetch_headers_pkg "$hdrpkg" "$fix_dir/$hdrpkg" && return 0
+    done < <(bc250_headers_pkg_name)
+    print_info "Could not pre-stage the headers package from any known repo channel; letting fetch-sources.sh try (and report) on its own."
 }
 
 audio_fix_resolve_fullsha() {
@@ -3217,6 +3268,7 @@ install_audio_fix() {
     print_step "AUDIO" "Installing DisplayPort Audio/Video Clock + GPU Metrics Fix"
 
     require_kernel_version || return 1
+    kernel_73_guard || return 1
 
     audio_fix_cleanup_legacy_edid
 
@@ -3479,6 +3531,7 @@ run_revert_ds5_chord_vdf() {
 install_ds5_bridge_fix() {
     print_step "DS5-BRIDGE" "Installing DS5 Bridge PS Button Fix (patched hid-playstation.ko)"
     require_kernel_version || return 1
+    kernel_73_guard || return 1
 
     echo -e "  ${YELLOW}⚠  This builds and installs a patched hid-playstation.ko kernel module.${RESET}"
     echo -e "  ${YELLOW}⚠  A bad build can prevent the DualSense driver from loading at boot.${RESET}"
@@ -4807,6 +4860,7 @@ install_gfx1013_fix() {
     print_step "GFX1013" "Installing GFX1013 Compute Queue Fix"
 
     require_kernel_version || return 1
+    kernel_73_guard || return 1
 
     echo -e "  ${YELLOW}⚠  This rebuilds and replaces amdgpu.ko with a kernel-specific patched module.${RESET}"
     echo -e "  ${YELLOW}⚠  A bad build can leave the machine with no display at boot.${RESET}"
@@ -4822,7 +4876,7 @@ install_gfx1013_fix() {
     # Mesh shader mode selection
     local mesh_flag=""
     echo -e "  ${CYAN}Mesh Shader Mode:${RESET}"
-    echo -e "  ${DIM}  1) MastaG (default): DirectMesh v1.3 mesh+task shaders via RADV_DIRECTMESH=1${RESET}"
+    echo -e "  ${DIM}  1) MastaG (default): DirectMesh v1.4 mesh+task shaders via RADV_DIRECTMESH=1${RESET}"
     echo -e "  ${DIM}     MESH+TASK, barycentrics, DGC and indexed draws. Opt-in per-game.${RESET}"
     echo -e "  ${DIM}  2) Native (lonewolf): Native MESH only on GFX10, no GFX10.3 spoof${RESET}"
     echo -e "  ${DIM}     MESH always available, no TASK shader support. No env var needed.${RESET}"
@@ -4982,9 +5036,14 @@ install_combined_fix() {
         "+TTM NULL-page Guard:Prevent crashes from NULL page mappings"
     )
 
-    # DSC + HDMI 2.1 PCON is one feature (one amdgpu.bc250_hdmi21 switch); kernel 7.x only
-    if [[ "$kver_major" -ge 7 ]]; then
+    # DSC + HDMI 2.1 PCON is one feature (one amdgpu.bc250_hdmi21 switch); kernel 7.x only.
+    # Hidden on 7.3+ until the PCON patch set is ported — Valve reworked its
+    # HDMI 2.1 VRR/FRL/ALLM stack there, so the 7.2 patches no longer apply.
+    if [[ "$kver_major" -ge 7 ]] && ! { [[ "$kver_major" -eq 7 ]] && [[ "$kver_minor" -ge 3 ]]; }; then
         checklist_items+=("+DSC + HDMI 2.1 PCON (Exp):4K120 4:4:4 via DP->HDMI 2.1; incl. opt-in CH7218 quirk (amdgpu.bc250_ch7218_quirk=1)")
+    fi
+    if [[ "$kver_major" -eq 7 ]] && [[ "$kver_minor" -ge 3 ]]; then
+        print_info "Kernel 7.3 detected: HDMI 2.1 VRR/FRL/ALLM is now handled by Valve's own amdgpu stack. Our DSC/PCON patches are not ported to 7.3 yet and are hidden."
     fi
 
     # DP Spread Spectrum only needed before kernel 7.2 (upstream since then)
@@ -5044,7 +5103,7 @@ install_combined_fix() {
     local mesh_flag=""
     if [[ $do_gfx -eq 1 ]]; then
         echo -e "  ${CYAN}Mesh Shader Mode:${RESET}"
-        echo -e "  ${DIM}  1) MastaG (default): DirectMesh v1.3 mesh+task shaders via RADV_DIRECTMESH=1${RESET}"
+        echo -e "  ${DIM}  1) MastaG (default): DirectMesh v1.4 mesh+task shaders via RADV_DIRECTMESH=1${RESET}"
         echo -e "  ${DIM}  2) Native (lonewolf): Native MESH only on GFX10, no GFX10.3 spoof${RESET}"
         echo ""
         local mesh_choice
@@ -5223,10 +5282,12 @@ aic8800_prefetch_headers() {
     local drv="$1" rel hdrpkg tmp
     rel="$(uname -r)"
     [[ -d "$drv/steamos-headers/usr/lib/modules/$rel/build" ]] && return 0
-    hdrpkg=$(bc250_headers_pkg_name "$rel") || return 0
-
+    local ok=0
     tmp=$(mktemp -d)
-    if bc250_fetch_headers_pkg "$hdrpkg" "$tmp/$hdrpkg"; then
+    while IFS= read -r hdrpkg; do
+        bc250_fetch_headers_pkg "$hdrpkg" "$tmp/$hdrpkg" && { ok=1; break; }
+    done < <(bc250_headers_pkg_name "$rel")
+    if (( ok )); then
         mkdir -p "$drv/steamos-headers"
         tar --zstd -xf "$tmp/$hdrpkg" -C "$drv/steamos-headers"
         chown -R "$REAL_USER":"$REAL_USER" "$drv/steamos-headers" 2>/dev/null || true
@@ -6419,12 +6480,7 @@ install_gpu() {
     if [[ -f "$GPU_DEST" ]] && ! grep -q '^\[dbus\]' "$GPU_DEST"; then
         printf '[dbus]\nenabled = true\n' | cat - "$GPU_DEST" > "${GPU_DEST}.tmp" && mv "${GPU_DEST}.tmp" "$GPU_DEST"
     fi
-    systemctl restart "$GPU_SERVICE"
-    if systemctl is-active --quiet "$GPU_SERVICE"; then
-        print_info "GPU service is running with current config."
-    else
-        print_error "GPU service failed to start! Check: journalctl -u $GPU_SERVICE"
-    fi
+    gpu_governor_restart
 }
 
 oc_edit_cpu_config_nano() {
@@ -6458,12 +6514,7 @@ oc_edit_gpu_config_nano() {
     # ncurses keypad/cursor addressing (arrow-key navigation) works.
     nano "$GPU_DEST" < /dev/tty > /dev/tty 2>&1 || true
     if confirm "Would you like to restart the GPU service to apply changes?"; then
-        systemctl restart "$GPU_SERVICE"
-        if systemctl is-active --quiet "$GPU_SERVICE"; then
-            print_success "GPU service restarted successfully."
-        else
-            print_error "GPU service failed to start! Check: journalctl -u $GPU_SERVICE"
-        fi
+        gpu_governor_restart "GPU service restarted successfully."
     fi
 }
 
@@ -7450,22 +7501,18 @@ install_fsr4_launch_options_plugin() {
 # EMULATORS
 # ==============================================================================
 
-KYTY_REPO="dmorazasanchez/KytyPS5-Native-beta"
-KYTY_DIR="${REAL_HOME}/Applications/kytyps5-beta"
+KYTY_REPO="MastaG/KytyPS5-Native"          # 'bc250' branch nightlies (releases/latest)
+KYTY_ASSET="KytyPS5-Native-x86_64.AppImage"
+KYTY_DIR="${REAL_HOME}/Applications/kytyps5-native"
+KYTY_LEGACY_DIR="${REAL_HOME}/Applications/kytyps5-beta"   # dmorazasanchez beta (<= v1.12.0)
 KYTY_HELPER_SVC="kyty-lodhw.service"
+KYTY_TTM_PAGES=3670016                     # 14 GiB GTT
+KYTY_AMDGPU_PARAMS="amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0"
+KYTY_CMDLINE_STATE="/var/lib/bc250/kyty-cmdline.prev"
 LICHII_REPO="lethevimlet/lichii-bc250"
 LICHII_DIR="${REAL_HOME}/Applications/lichii-bc250"
 LICHII_INSTALL_URL="https://raw.githubusercontent.com/${LICHII_REPO}/main/tools/bc250/bc250-install.sh"
 LICHII_UNINSTALL_URL="https://raw.githubusercontent.com/${LICHII_REPO}/main/tools/bc250/bc250-uninstall.sh"
-
-kyty_appimage() {
-    [[ -d "$KYTY_DIR" ]] || return 0
-    find "$KYTY_DIR" -maxdepth 1 -name 'KytyPS5-*.AppImage' 2>/dev/null | sort -V | tail -n1 || true
-}
-
-kyty_installed() {
-    [[ -n "$(kyty_appimage)" ]] && { [[ -d /var/lib/kyty-beta-system ]] || [[ -f "/etc/systemd/system/${KYTY_HELPER_SVC}" ]]; }
-}
 
 lichii_installed() {
     # eden-cli is a symlink (lichii/eden-cli -> usr/bin/eden-cli) — test -x follows it.
@@ -7473,90 +7520,187 @@ lichii_installed() {
         find "$LICHII_DIR" -maxdepth 3 \( -type f -o -type l \) -name 'eden*' 2>/dev/null | grep -q .
 }
 
+kyty_appimage() {
+    [[ -x "$KYTY_DIR/$KYTY_ASSET" ]] && echo "$KYTY_DIR/$KYTY_ASSET"
+    return 0
+}
+
+kyty_installed() {
+    [[ -n "$(kyty_appimage)" ]] && [[ -f "/etc/systemd/system/${KYTY_HELPER_SVC}" ]]
+}
+
+# Root runs the AppImage itself (root cannot read a user's FUSE mount);
+# SUDO_USER tells MastaG's install-helper.sh which account joins `render`.
+# Falls back to extract-and-run where FUSE is unavailable to root.
+kyty_root() {
+    SUDO_USER="$REAL_USER" "$1" "${@:2}" || SUDO_USER="$REAL_USER" APPIMAGE_EXTRACT_AND_RUN=1 "$1" "${@:2}"
+}
+
+# GRUB_CMDLINE_LINUX_DEFAULT edits — same mechanism as RAM/VRAM Split.
+# The pre-install ttm.pages_limit value is saved so revert puts it back.
+kyty_cmdline_apply() {
+    local prev
+    prev=$(grep -oE 'ttm\.pages_limit=[0-9]+' "$GRUB_DEFAULT" | head -1 | cut -d= -f2)
+    mkdir -p "$(dirname "$KYTY_CMDLINE_STATE")"
+    [[ -f "$KYTY_CMDLINE_STATE" ]] || printf 'ttm=%s\n' "${prev:-none}" > "$KYTY_CMDLINE_STATE"
+    steamos_writable "
+        cp \"$GRUB_DEFAULT\" \"$GRUB_DEFAULT.bak-kyty\"
+        sed -i -E 's/ ?amdgpu\\.(sched_policy|vm_update_mode|cwsr_enable)=-?[0-9]+//g' \"$GRUB_DEFAULT\"
+        sed -i -E 's/ ?ttm\\.pages_limit=[0-9]+//g' \"$GRUB_DEFAULT\"
+        sed -i 's/GRUB_CMDLINE_LINUX_DEFAULT=\"\\([^\"]*\\)\"/GRUB_CMDLINE_LINUX_DEFAULT=\"\\1 ttm.pages_limit=$KYTY_TTM_PAGES $KYTY_AMDGPU_PARAMS\"/' \"$GRUB_DEFAULT\"
+        grub_regen
+    "
+}
+
+kyty_cmdline_revert() {
+    [[ -f "$KYTY_CMDLINE_STATE" ]] || return 0
+    local prev; prev=$(sed -n 's/^ttm=//p' "$KYTY_CMDLINE_STATE")
+    local restore=""
+    [[ "$prev" =~ ^[0-9]+$ ]] && restore=" ttm.pages_limit=$prev"
+    steamos_writable "
+        sed -i -E 's/ ?amdgpu\\.(sched_policy|vm_update_mode|cwsr_enable)=-?[0-9]+//g' \"$GRUB_DEFAULT\"
+        sed -i -E 's/ ?ttm\\.pages_limit=[0-9]+//g' \"$GRUB_DEFAULT\"
+        sed -i 's/GRUB_CMDLINE_LINUX_DEFAULT=\"\\([^\"]*\\)\"/GRUB_CMDLINE_LINUX_DEFAULT=\"\\1$restore\"/' \"$GRUB_DEFAULT\"
+        grub_regen
+    " && rm -f "$KYTY_CMDLINE_STATE"
+}
+
+# Old dmorazasanchez beta (toolkit <= v1.12.0) — upstream --prepare-system artifacts.
+kyty_legacy_cleanup() {
+    [[ -d /var/lib/kyty-beta-system || -f /etc/modprobe.d/kytyps5-native.conf ]] || \
+        [[ -d "$KYTY_LEGACY_DIR" ]] || return 0
+    print_info "Removing the old KytyPS5 Beta (dmorazasanchez) install..."
+    local old; old=$(find "$KYTY_LEGACY_DIR" -maxdepth 1 -name 'KytyPS5-*.AppImage' 2>/dev/null | sort -V | tail -n1)
+    if [[ -n "$old" ]]; then
+        "$old" --prepare-system --revert || print_error "Old beta --revert reported errors."
+    fi
+    systemctl disable --now "$KYTY_HELPER_SVC" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${KYTY_HELPER_SVC}" \
+          /etc/modprobe.d/kytyps5-native.conf /etc/default/grub.d/kytyps5-native.cfg
+    rm -rf /var/lib/kyty-beta-system "$KYTY_LEGACY_DIR"
+    systemctl daemon-reload
+}
+
 install_kyty() {
-    print_step "KYTY" "Install KytyPS5-Native Beta (PS5 emulator)"
-    echo -e "  ${DIM}  dmorazasanchez fork — plug-and-play AppImage built for SteamOS${RESET}"
-    echo -e "  ${DIM}  You provide your own games; no game data/firmware is included${RESET}"
+    print_step "KYTY" "Install KytyPS5-Native (MastaG bc250 nightly — PS5 emulator)"
+    echo -e "  ${DIM}  MastaG/KytyPS5-Native 'bc250' branch: asset streaming, Steam shortcuts, DualSense${RESET}"
+    echo -e "  ${DIM}  You provide your own decrypted game dumps; no game data/firmware is included${RESET}"
     echo ""
 
     if modinfo amdgpu 2>/dev/null | grep -q bc250_gfx_queues; then
         print_success "Patched amdgpu detected (bc250_gfx_queues) — kernel prerequisites OK."
     else
         print_error "Patched amdgpu not detected (no bc250_gfx_queues module param)."
-        print_info  "KytyPS5 works best with this toolkit's Combined Fix / GFX1013 kernel patches."
+        print_info  "KytyPS5 needs this toolkit's Combined Fix / GFX1013 kernel patches for async compute."
         confirm "Continue anyway?" || return 0
     fi
-    print_info "KytyPS5 also recommends UMA_SIZE=512MB — the RAM/VRAM Split default (menu 2 → option 9)."
+    local vram; vram=$(cat /sys/class/drm/card*/device/mem_info_vram_total 2>/dev/null | head -1)
+    (( ${vram:-0} > 0 && ${vram:-0} <= 536870912 )) || \
+        print_info "VRAM is not 512 MB — larger games need it (RAM/VRAM Split: menu 2 → option 9)."
 
-    local meta tag app_url sha_url img name
-    # releases are all marked prerelease upstream → /releases/latest 404s; take the newest entry instead.
-    meta=$(curl -fsSL "https://api.github.com/repos/${KYTY_REPO}/releases?per_page=1") || {
-        fail_with_log "Could not query the KytyPS5-Native-beta releases." "KytyPS5"; return 1; }
-    tag=$(python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["tag_name"])' <<<"$meta" 2>/dev/null) || true
-    app_url=$(python3 -c 'import json,sys; print(next(a["browser_download_url"] for a in json.load(sys.stdin)[0]["assets"] if a["name"].endswith("x86_64.AppImage")))' <<<"$meta" 2>/dev/null) || true
-    sha_url=$(python3 -c 'import json,sys; print(next((a["browser_download_url"] for a in json.load(sys.stdin)[0]["assets"] if a["name"]=="SHA256SUMS"),""))' <<<"$meta" 2>/dev/null) || true
-    [[ -n "$app_url" ]] || { fail_with_log "No x86_64.AppImage asset in release ${tag:-unknown}." "KytyPS5"; return 1; }
-    name=$(basename "$app_url"); img="$KYTY_DIR/$name"
+    kyty_legacy_cleanup
+
+    local meta tag app_url sha_url img
+    if meta=$(curl -fsSL "https://api.github.com/repos/${KYTY_REPO}/releases/latest" 2>/dev/null); then
+        read -r tag app_url sha_url < <(python3 -c '
+import json,sys
+r=json.load(sys.stdin); a={x["name"]:x["browser_download_url"] for x in r["assets"]}
+n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYTY_ASSET" <<<"$meta" 2>/dev/null) || true
+    else
+        # API refused (403 = 60 req/h anonymous rate limit): the web redirect
+        # of /releases/latest names the tag without using the API.
+        tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${KYTY_REPO}/releases/latest" 2>/dev/null)
+        tag=${tag##*/tag/}
+        [[ -n "$tag" && "$tag" != http* ]] || {
+            fail_with_log "Could not query the KytyPS5-Native releases (GitHub unreachable or rate-limited — try again in an hour)." "KytyPS5"; return 1; }
+        app_url="https://github.com/${KYTY_REPO}/releases/download/${tag}/${KYTY_ASSET}"
+        sha_url="${app_url}.sha256"
+        print_info "GitHub API rate-limited — using the release page (${tag})."
+    fi
+    [[ -n "$app_url" && "$app_url" != "-" ]] || { fail_with_log "No ${KYTY_ASSET} in release ${tag:-unknown}." "KytyPS5"; return 1; }
+    img="$KYTY_DIR/$KYTY_ASSET"
 
     runuser -u "$REAL_USER" -- mkdir -p "$KYTY_DIR" || {
         fail_with_log "Could not create ${KYTY_DIR}." "KytyPS5"; return 1; }
-    print_info "Downloading ${name} (~940 MB)..."
-    runuser -u "$REAL_USER" -- curl -fL -C - --retry 3 --progress-bar -o "$img" "$app_url" || {
-        fail_with_log "AppImage download failed." "KytyPS5"; return 1; }
-    if [[ -n "$sha_url" ]]; then
-        runuser -u "$REAL_USER" -- curl -fsSL -o "$KYTY_DIR/SHA256SUMS" "$sha_url" &&
-        (cd "$KYTY_DIR" && sha256sum -c SHA256SUMS --ignore-missing 2>/dev/null | grep -qF -- "${name}: OK") || {
-            fail_with_log "SHA-256 verification failed for the AppImage." "KytyPS5"; return 1; }
-        print_success "SHA-256 verified."
+    # /home is shared by both A/B slots: after a slot switch the AppImage is
+    # already current and only the per-slot parts (GRUB params, helper) are missing.
+    if [[ -x "$img" && "$(cat "$KYTY_DIR/RELEASE" 2>/dev/null)" == "$tag" ]]; then
+        print_success "AppImage ${tag} already installed — skipping download."
+    else
+        print_info "Downloading ${tag} (~320 MB)..."
+        runuser -u "$REAL_USER" -- curl -fL --retry 3 --progress-bar -o "$img.part" "$app_url" || {
+            rm -f "$img.part"; fail_with_log "AppImage download failed." "KytyPS5"; return 1; }
+        if [[ "$sha_url" != "-" ]]; then
+            local want got
+            want=$(curl -fsSL "$sha_url" | awk '{print $1; exit}')
+            got=$(sha256sum "$img.part" | awk '{print $1}')
+            [[ -n "$want" && "$want" == "$got" ]] || {
+                rm -f "$img.part"; fail_with_log "SHA-256 verification failed for the AppImage." "KytyPS5"; return 1; }
+            print_success "SHA-256 verified."
+        fi
+        mv -f "$img.part" "$img"; chmod +x "$img"; chown "$REAL_USER:$REAL_USER" "$img"
+        echo "$tag" > "$KYTY_DIR/RELEASE"; chown "$REAL_USER:$REAL_USER" "$KYTY_DIR/RELEASE"
     fi
-    chmod +x "$img"; chown "$REAL_USER:$REAL_USER" "$img" "$KYTY_DIR/SHA256SUMS" 2>/dev/null || true
 
-    print_info "Upstream --prepare-system dry-run (exact changes it wants to make):"
-    "$img" --prepare-system --dry-run || true
     echo ""
-    confirm "Apply --prepare-system (amdgpu options + 14 GiB GTT + GPU helper)?" || {
-        print_info "AppImage kept at ${img} — run '--prepare-system' yourself later."
-        return 0; }
-    "$img" --prepare-system || { fail_with_log "--prepare-system failed." "KytyPS5"; return 1; }
-    runuser -u "$REAL_USER" -- "$img" --install-desktop 2>/dev/null || \
-        print_info "Desktop entry step skipped — add the AppImage to Steam as a non-Steam game (Proton OFF)."
-    print_success "KytyPS5 Beta installed. REBOOT, then launch it (add to Steam as non-Steam game if missing)."
+    print_info "Kernel command line for KytyPS5 (GRUB, applies to ALL games):"
+    echo -e "    ttm.pages_limit=${KYTY_TTM_PAGES}  ${DIM}(14 GiB GTT; RAM/VRAM Split uses 12 GiB — restored on revert)${RESET}"
+    echo -e "    ${KYTY_AMDGPU_PARAMS}  ${DIM}(async compute on KFD queues)${RESET}"
+    if confirm "Apply these kernel parameters?"; then
+        kyty_cmdline_apply || { fail_with_log "Failed to update GRUB for KytyPS5." "KytyPS5 — grub"; return 1; }
+    else
+        print_info "Skipped — large games stall while loading and async-compute games are unplayable without them."
+    fi
+
+    print_info "Installing the kyty-lodhw GPU helper (upstream --install-helper: service, 'render' group, zswap shrinker off)..."
+    kyty_root "$img" --install-helper || { fail_with_log "--install-helper failed." "KytyPS5"; return 1; }
+    runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$REAL_USER")/bus" APPIMAGE="$img" "$img" --install-desktop >/dev/null 2>&1 || \
+        print_info "Desktop entry step skipped."
+    runuser -u "$REAL_USER" -- mkdir -p "$REAL_HOME/Games/PS5"
+
+    print_success "KytyPS5-Native ${tag} installed. REBOOT (kernel params + render group)."
+    print_info "Put each game in its own folder under ~/Games/PS5, then use 'Sync PS5 games to Steam'."
+    print_info "In Steam: turn Steam Input OFF for each PS5 shortcut (motion/haptics/speaker need it)."
+}
+
+kyty_sync_shortcuts() {
+    print_step "KYTY" "Add ~/Games/PS5 games to Steam (upstream --add-shortcuts)"
+    local img; img=$(kyty_appimage)
+    [[ -n "$img" ]] || { print_error "KytyPS5-Native is not installed."; return 1; }
+    print_info "Steam is stopped while shortcuts are written and started again afterwards."
+    runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$REAL_USER")/bus" APPIMAGE="$img" "$img" --add-shortcuts "$REAL_HOME/Games/PS5" --prune
 }
 
 run_kyty_status() {
     print_step "KYTY" "KytyPS5-Native status"
     local img; img=$(kyty_appimage)
     [[ -n "$img" ]] || { print_info "No AppImage in ${KYTY_DIR}."; return 0; }
-    "$img" --prepare-system --status 2>/dev/null || print_info "--prepare-system --status unavailable."
+    echo "  Release: $(cat "$KYTY_DIR/RELEASE" 2>/dev/null || echo unknown)"
+    echo "  Cmdline: $(grep -oE 'ttm\.pages_limit=[0-9]+|amdgpu\.(sched_policy|vm_update_mode|cwsr_enable)=-?[0-9]+' /proc/cmdline | tr '\n' ' ')"
     echo ""
-    local st; st=$(systemctl is-active "$KYTY_HELPER_SVC" 2>/dev/null || echo "not installed")
-    echo "  GPU helper (kyty-lodhw): ${st}"
+    runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$REAL_USER")/bus" "$img" --doctor || true
 }
 
 revert_kyty() {
-    print_step "KYTY" "Revert KytyPS5-Native Beta"
+    print_step "KYTY" "Revert KytyPS5-Native"
+    confirm "Removes the GPU helper, the zswap tweak, the kernel parameters and the AppImage (saves are kept). Proceed?" || return 0
     local img; img=$(kyty_appimage)
-    confirm "Removes the driver options, GTT override and GPU helper (upstream --revert) and deletes the AppImage. Proceed?" || return 0
     if [[ -n "$img" ]]; then
-        runuser -u "$REAL_USER" -- "$img" --install-desktop --remove 2>/dev/null || true
-        "$img" --prepare-system --revert || print_error "Upstream --revert reported errors — check /var/lib/kyty-beta-system/prepare-system.json"
+        kyty_root "$img" --remove-helper || print_error "Upstream --remove-helper reported errors."
     else
-        print_info "AppImage missing — removing known artifacts directly."
         systemctl disable --now "$KYTY_HELPER_SVC" 2>/dev/null || true
-        rm -f "/etc/systemd/system/${KYTY_HELPER_SVC}" \
-              /etc/modprobe.d/kytyps5-native.conf /etc/default/grub.d/kytyps5-native.cfg
-        rm -rf /var/lib/kyty-beta-system
+        rm -f "/etc/systemd/system/${KYTY_HELPER_SVC}" /etc/tmpfiles.d/kytyps5-zswap.conf
+        rm -rf /var/lib/kyty-lodhw
         systemctl daemon-reload
-        # Only regenerate the bootloader on non-SteamOS hosts — SteamOS's grub.d
-        # drop-in removal is enough (the toolkit never touches the bootloader there).
-        if ! is_steamos; then
-            command -v update-grub >/dev/null && update-grub || \
-                print_info "Run update-grub (or reboot) so the ttm.pages_limit override leaves the cmdline."
-        fi
     fi
+    kyty_cmdline_revert || print_error "Could not restore GRUB — check ${GRUB_DEFAULT}.bak-kyty"
+    kyty_legacy_cleanup
+    rm -f "$REAL_HOME/.local/share/applications/kytyps5-native-appimage.desktop" \
+          "$REAL_HOME/.local/share/icons/hicolor/scalable/apps/kytyps5-native-appimage.svg"
     rm -rf "$KYTY_DIR"
-    print_info "Saves/settings kept at ~/.local/share/KytyPS5-Beta — delete manually to purge."
-    print_success "KytyPS5 reverted — REBOOT to restore stock amdgpu behavior."
+    print_info "Saves/settings kept at ~/.local/share/KytyPS5-Native and ~/.config/KytyPS5-Native."
+    print_info "Your account stays in the 'render' group; Steam shortcuts are left (remove in Steam)."
+    print_success "KytyPS5 reverted — REBOOT to restore the previous kernel parameters."
 }
 
 install_lichii() {
@@ -7590,7 +7734,7 @@ install_lichii() {
 lichii_game_shortcut() {
     print_step "LICHII" "Create a game shortcut (Linux menu + Steam)"
     if ! lichii_installed; then
-        print_error "Lichii not installed — run option 4 first."
+        print_error "Lichii not installed — run option 5 first."
         return 1
     fi
 
@@ -7792,13 +7936,14 @@ run_emulators_menu() {
         print_section "Emulators"
         echo -e "  ${DIM}BC-250-tuned emulators + the generic EmuDeck suite. Games/firmware are never included.${RESET}"
         echo ""
-        print_item "1" "KytyPS5-Native Beta"        "PS5 emulator (dmorazasanchez AppImage) — status: $(kyty_installed && echo installed || echo "not installed")"
-        print_item "2" "KytyPS5 Status"              "Driver options, GTT, GPU helper, upscalers"
-        print_item "3" "Revert KytyPS5"              "Remove driver options + helper + AppImage (keeps saves)"
-        print_item "4" "Lichii BC-250"               "Zelda OoT Switch 2 native — status: $(lichii_installed && echo installed || echo "not installed")"
-        print_item "5" "Lichii Game Shortcut"        "ROM path (.nup/folder) → Linux menu + Steam shortcut"
-        print_item "6" "Revert Lichii"               "Remove Lichii via upstream uninstaller"
-        print_item "7" "EmuDeck Installer"           "Download official installer to Desktop (all other emulators)"
+        print_item "1" "KytyPS5-Native"             "PS5 emulator (MastaG bc250 nightly) — status: $(kyty_installed && echo installed || echo "not installed")"
+        print_item "2" "Sync PS5 games to Steam"     "~/Games/PS5 → Steam shortcuts with artwork"
+        print_item "3" "KytyPS5 Status"              "Release, kernel params, upstream --doctor"
+        print_item "4" "Revert KytyPS5"              "Remove helper + kernel params + AppImage (keeps saves)"
+        print_item "5" "Lichii BC-250"               "Zelda OoT Switch 2 native — status: $(lichii_installed && echo installed || echo "not installed")"
+        print_item "6" "Lichii Game Shortcut"        "ROM path (.nup/folder) → Linux menu + Steam shortcut"
+        print_item "7" "Revert Lichii"               "Remove Lichii via upstream uninstaller"
+        print_item "8" "EmuDeck Installer"           "Download official installer to Desktop (all other emulators)"
         print_item "0" "Back" ""
         echo ""
         echo -e "  ${BOLD}${CYAN}═════════════════════════════════════════════════════════════════════${RESET}"
@@ -7806,12 +7951,13 @@ run_emulators_menu() {
 
         case "$emu_choice" in
             1) install_kyty;          press_enter ;;
-            2) run_kyty_status;       press_enter ;;
-            3) revert_kyty;           press_enter ;;
-            4) install_lichii;        press_enter ;;
-            5) lichii_game_shortcut;  press_enter ;;
-            6) revert_lichii;         press_enter ;;
-            7) install_emudeck;       press_enter ;;
+            2) kyty_sync_shortcuts;   press_enter ;;
+            3) run_kyty_status;       press_enter ;;
+            4) revert_kyty;           press_enter ;;
+            5) install_lichii;        press_enter ;;
+            6) lichii_game_shortcut;  press_enter ;;
+            7) revert_lichii;         press_enter ;;
+            8) install_emudeck;       press_enter ;;
             0) return 0 ;;
             *)
                 print_error "Invalid selection: '$emu_choice'"
@@ -8467,9 +8613,28 @@ if [[ "${1:-}" == "--revert-all" ]]; then
 fi
 
 # Validate prerequisites for Combined Fix installation
+# SteamOS 3.10 Preview (linux-neptune-73, kernel 7.3.x): games stall for
+# 5-25 s with any amdgpu (toolkit or stock Valve) — see README. Kernel module
+# builds are blocked there unless BC250_ALLOW_KERNEL_73=1 (testing only).
+kernel_is_73plus() {
+    local k; k=$(uname -r)
+    [[ "$k" == *-neptune-7[3-9]-* ]] || { [[ "$k" =~ ^7\.([0-9]+)\. ]] && (( BASH_REMATCH[1] >= 3 )); }
+}
+
+kernel_73_guard() {
+    kernel_is_73plus || return 0
+    [[ "${BC250_ALLOW_KERNEL_73:-0}" == 1 ]] && { print_warning "Kernel $(uname -r): BC250_ALLOW_KERNEL_73=1 — building anyway (untested)."; return 0; }
+    print_error "Kernel $(uname -r) (SteamOS 3.10 Preview) is NOT supported yet."
+    print_info "Games stall for 5-25 s on kernel 7.3.x (also with Valve's stock driver)."
+    print_info "Switch the update channel to Beta (SteamOS 3.9, kernel 7.2.x) — see the README:"
+    print_info "${REPO_URL}#steamos-310-preview--kernel-73-not-supported"
+    return 1
+}
+
 validate_combined_fix_prerequisites() {
     local check_mesa="${1:-1}"
     print_step "VALIDATE" "Validating Combined Fix prerequisites"
+    kernel_73_guard || return 1
 
     # Check disk space (>5GB free)
     local required_space_gb=5

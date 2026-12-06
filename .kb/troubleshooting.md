@@ -275,3 +275,18 @@ dmesg | grep -iE 'CH7218|PCON|FRL|frl_lt|dongle'
 - **Detect the BIOS**: `cat /sys/class/dmi/id/bios_version` (`P3.00` = stock).
 - **Toolkit behaviour (v1.9.3+)**: reads the BIOS version and only offers the
   param on a stock BIOS; on a modded board it offers to remove it if present.
+
+## CEC daemon false power-on after address re-claim (found Dec-05, not fixed)
+`bc250-cec-retrain/bc250-cec-daemon.sh`: `log()` prints to stdout and is
+called inside `query_power_state()`, which runs in `$(...)` — the log line
+pollutes the polled state, next "on" looks like off→on, DP retrains (short
+blank + audio drop). Upstream fix: MastaG linux-cachyos-bc250 b45d3cf
+(log to stderr, poll loop keeps previous state for non on/off/unknown).
+
+## Build fails: `GLIBC_2.44 not found` (python bpf_doc.py) — fixed 2026-12-06
+fetch-sources.sh pulled build deps from the rolling `extra-main`/`core-main`
+repos; once they moved to glibc 2.44 (SteamOS 3.10), the python in deps/
+couldn't run on 3.9 (glibc 2.43). deps/ is in /home, shared by both A/B slots.
+Fix: DEP_REPOS now follows `[core-<branch>]` from /etc/pacman.conf (core-3.9,
+core-3.10, …), and deps/ is wiped when `.os-key` (VERSION_ID-BUILD_ID + repos)
+changes — switching slots rebuilds deps automatically.
