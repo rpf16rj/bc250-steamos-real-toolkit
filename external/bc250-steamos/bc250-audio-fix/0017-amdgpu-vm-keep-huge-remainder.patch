@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MastaG <mastag@gmail.com>
+Date: Sun, 6 Dec 2026 14:00:00 +0100
+Subject: [PATCH] drm/amdgpu: BC-250 keep the remainder of a split huge PDE
+ mapped
+
+0033 keeps the PTEs of a clipped mapping's remainders. That is not enough
+where the clipped mapping was written as a huge page: a contiguous, aligned
+2 MiB of it is one PDE (GTT runs of TTM's order-9/10 chunks qualify). Clearing
+part of that window makes the page walk allocate a page table block for it,
+write the cleared range there and point the PDE at the new block. The rest of
+the window, the remainder that stays mapped, has no PTEs in that block until
+its BO's next update, which a KFD queue never triggers.
+
+KytyPS5-Native replaces the tail of a block mapping with PRT while the title
+streams; on a BC-250 the GPU then faulted on the kept head a few ms after the
+split (2026-12-06, exit 70 within 1.5 minutes). Its userspace workaround maps
+the kept part again with one more GEM_VA per split.
+
+Write that part of the remainder again in the same update instead, from
+amdgpu_vm_bo_clear_mappings(), before amdgpu_vm_update_pdes() points the PDE
+at the new block: at most one block's worth of PTEs per split end, no extra
+ioctl and no extra TLB flush, and only where the window really is a huge PDE
+(no page table block below it). Per-VM BOs only (their reservation is the
+root PD's, held here) and PRT remainders.
+
+amdgpu.bc250_prt_remainder_huge (Y, writable at runtime for an A/B) turns it
+off; userspace reads it to know the kernel does this. bc250_kept_huge counts
+the split ends that hit a huge PDE (each a hole without the fix), and
+bc250_kept_rewrites the ones written again.
+
+[bc250-steamos-real-toolkit] Ported to linux-neptune-72 7.2.7 (Valve
+already carries its own amdgpu_vm_update_ctx / explicit-sync series, so
+upstream 0030/0031 are not needed and call sites use ctx->adev/ctx->vm).
+Upstream: MastaG/linux-cachyos-bc250 patches/linux-cachyos/0040-amdgpu-vm-keep-huge-remainder.patch
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index 65c3f45..6ba48e9 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -2466,6 +2466,108 @@ module_param_named(bc250_prt_remainder, amdgpu_bc250_prt_remainder, bool, 0444);
+ MODULE_PARM_DESC(bc250_prt_remainder,
+ 		 "Clipped mappings keep their remainders' PTEs in the same GEM_VA (read-only marker, Y)");
+ 
++/*
++ * BC-250: a contiguous, aligned 2 MiB of a mapping is written as one PDE (a
++ * huge page). Clearing part of it makes the page walk allocate a page table
++ * block for that window, write the cleared range there and point the PDE at
++ * it: the rest of the window, a split remainder that stays mapped, has no
++ * PTEs in the new block until its BO's next update. A queue running alongside
++ * the ioctl (KFD) then faults there. Write that part of the remainder again in
++ * the same update, before amdgpu_vm_update_pdes() points the PDE at the new
++ * block: at most one block's worth of PTEs per split end, only where the
++ * window really is a huge PDE (no page table block below it). Only per-VM BOs, whose
++ * reservation is the root PD's and so held here. Read-write for an A/B;
++ * userspace that remaps the kept part itself (KytyPS5-Native) reads Y and
++ * skips that.
++ */
++static bool amdgpu_bc250_prt_remainder_huge = true;
++module_param_named(bc250_prt_remainder_huge, amdgpu_bc250_prt_remainder_huge, bool, 0644);
++MODULE_PARM_DESC(bc250_prt_remainder_huge,
++		 "Clipping a mapping writes its remainder again in the split 2 MiB window, so a huge PDE never leaves it unmapped (Y, default)");
++
++static int amdgpu_vm_bc250_rewrite_kept(struct amdgpu_vm_update_ctx *ctx,
++					struct amdgpu_bo_va_mapping *mapping,
++					uint64_t start, uint64_t last)
++{
++	struct amdgpu_device *adev = ctx->adev;
++	struct amdgpu_vm *vm = ctx->vm;
++	struct amdgpu_bo_va *bo_va = mapping->bo_va;
++	struct amdgpu_bo *bo = bo_va ? bo_va->base.bo : NULL;
++	dma_addr_t *pages_addr = NULL;
++	struct ttm_resource *mem;
++	uint64_t flags;
++	int r;
++
++	if (!bo_va)
++		return 0;
++	if (!bo) {
++		/* A PRT remainder: written as amdgpu_vm_bo_update() writes it. */
++		if (!(mapping->flags & AMDGPU_VM_PAGE_PRT))
++			return 0;
++		flags = 0;
++		amdgpu_gmc_get_vm_pte(adev, vm, NULL, mapping->flags, &flags);
++		return amdgpu_vm_update_range(ctx, false, false, false, true,
++					      start, last, flags, 0, 0,
++					      NULL, NULL, &vm->last_update);
++	}
++	if (bo_va->base.moved || !amdgpu_vm_is_bo_always_valid(vm, bo))
++		return 0;
++	mem = bo->tbo.resource;
++	if (!mem)
++		return 0;
++	if (mem->mem_type == TTM_PL_TT || mem->mem_type == AMDGPU_PL_PREEMPT)
++		pages_addr = bo->tbo.ttm->dma_address;
++
++	r = amdgpu_sync_resv(adev, &ctx->sync, bo->tbo.base.resv,
++			     AMDGPU_SYNC_EXPLICIT, vm);
++	if (r)
++		return r;
++
++	flags = amdgpu_ttm_tt_pte_flags(adev, bo->tbo.ttm, mem);
++	if (amdgpu_bo_encrypted(bo))
++		flags |= AMDGPU_PTE_TMZ;
++	if (!(mapping->flags & AMDGPU_VM_PAGE_READABLE))
++		flags &= ~AMDGPU_PTE_READABLE;
++	if (!(mapping->flags & AMDGPU_VM_PAGE_WRITEABLE))
++		flags &= ~AMDGPU_PTE_WRITEABLE;
++	amdgpu_gmc_get_vm_pte(adev, vm, bo, mapping->flags, &flags);
++
++	return amdgpu_vm_update_range(ctx, false, false, false,
++				      !(bo->flags & AMDGPU_GEM_CREATE_UNCACHED),
++				      start, last, flags,
++				      mapping->offset + ((start - mapping->start) <<
++							 AMDGPU_GPU_PAGE_SHIFT),
++				      amdgpu_ttm_adev(bo->tbo.bdev)->vm_manager.vram_base_offset,
++				      mem, pages_addr, &vm->last_update);
++}
++
++static unsigned long amdgpu_bc250_kept_huge;
++module_param_named(bc250_kept_huge, amdgpu_bc250_kept_huge, ulong, 0444);
++MODULE_PARM_DESC(bc250_kept_huge,
++		 "Split ends whose window was a huge PDE, i.e. holes without bc250_prt_remainder_huge (count)");
++static unsigned long amdgpu_bc250_kept_rewrites;
++module_param_named(bc250_kept_rewrites, amdgpu_bc250_kept_rewrites, ulong, 0444);
++MODULE_PARM_DESC(bc250_kept_rewrites, "Kept parts written again by bc250_prt_remainder_huge (count)");
++
++/* A split end at [start, last] of @mapping, in a window that may be a huge PDE. */
++static void amdgpu_vm_bc250_kept(struct amdgpu_vm_update_ctx *ctx,
++				 struct amdgpu_bo_va_mapping *mapping,
++				 uint64_t start, uint64_t last)
++{
++	int r;
++
++	if (!amdgpu_vm_pt_block_missing(ctx->adev, ctx->vm, start))
++		return;
++	WRITE_ONCE(amdgpu_bc250_kept_huge, amdgpu_bc250_kept_huge + 1);
++	if (!amdgpu_bc250_prt_remainder_huge)
++		return;
++	r = amdgpu_vm_bc250_rewrite_kept(ctx, mapping, start, last);
++	if (r)
++		DRM_DEBUG("BC-250: kept part rewrite failed (%d)\n", r);
++	else
++		WRITE_ONCE(amdgpu_bc250_kept_rewrites, amdgpu_bc250_kept_rewrites + 1);
++}
++
+ /**
+  * amdgpu_vm_bo_clear_mappings - remove all mappings in a specific range
+  *
+@@ -2484,7 +2586,7 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_vm_update_ctx *ctx,
+ 	struct amdgpu_bo_va_mapping *before, *after, *tmp, *next;
+ 	struct amdgpu_bo_va *bo_va;
+ 	LIST_HEAD(removed);
+-	uint64_t eaddr;
++	uint64_t eaddr, win;
+ 	int r;
+ 
+ 	r = amdgpu_vm_verify_parameters(ctx->adev, NULL, saddr, 0, size);
+@@ -2568,6 +2670,11 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_vm_update_ctx *ctx,
+ 		if (before->flags & AMDGPU_VM_PAGE_PRT)
+ 			amdgpu_vm_prt_get(ctx->adev);
+ 
++		/* The part of the split 2 MiB window before the range. */
++		win = ALIGN_DOWN(saddr, AMDGPU_VM_PTE_COUNT(ctx->adev));
++		if (win != saddr && before->start <= win)
++			amdgpu_vm_bc250_kept(ctx, before, win, saddr - 1);
++
+ 		if (amdgpu_vm_is_bo_always_valid(ctx->vm, bo) &&
+ 		    !before->bo_va->base.moved)
+ 			amdgpu_vm_bo_needs_update(&before->bo_va->base);
+@@ -2583,6 +2690,11 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_vm_update_ctx *ctx,
+ 		if (after->flags & AMDGPU_VM_PAGE_PRT)
+ 			amdgpu_vm_prt_get(ctx->adev);
+ 
++		/* The part of the split 2 MiB window after the range. */
++		win = ALIGN(eaddr + 1, AMDGPU_VM_PTE_COUNT(ctx->adev));
++		if (win != eaddr + 1 && after->last >= win - 1)
++			amdgpu_vm_bc250_kept(ctx, after, eaddr + 1, win - 1);
++
+ 		if (amdgpu_vm_is_bo_always_valid(ctx->vm, bo) &&
+ 		    !after->bo_va->base.moved)
+ 			amdgpu_vm_bo_needs_update(&after->bo_va->base);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+index 0954d27..036b289 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+@@ -686,6 +686,8 @@ void amdgpu_debugfs_vm_bo_info(struct amdgpu_vm *vm, struct seq_file *m);
+ #endif
+ 
+ int amdgpu_vm_pt_map_tables(struct amdgpu_device *adev, struct amdgpu_vm *vm);
++bool amdgpu_vm_pt_block_missing(struct amdgpu_device *adev,
++				struct amdgpu_vm *vm, uint64_t pfn);
+ 
+ bool amdgpu_vm_is_bo_always_valid(struct amdgpu_vm *vm, struct amdgpu_bo *bo);
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
+index b994150..232968f 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm_pt.c
+@@ -194,6 +194,29 @@ static bool amdgpu_vm_pt_descendant(struct amdgpu_device *adev,
+ 	return true;
+ }
+ 
++/**
++ * amdgpu_vm_pt_block_missing - no page table block below an address
++ *
++ * @adev: amdgpu_device pointer
++ * @vm: amdgpu_vm structure, root reserved
++ * @pfn: GPU page number
++ *
++ * BC-250: true when the walk for @pfn ends above the page table block level,
++ * i.e. the address is translated by a huge PDE (or not at all). Clearing part
++ * of such a window allocates a fresh block for it.
++ */
++bool amdgpu_vm_pt_block_missing(struct amdgpu_device *adev,
++				struct amdgpu_vm *vm, uint64_t pfn)
++{
++	struct amdgpu_vm_pt_cursor cursor;
++
++	amdgpu_vm_pt_start(adev, vm, pfn, &cursor);
++	while (cursor.level < AMDGPU_VM_PTB)
++		if (!amdgpu_vm_pt_descendant(adev, &cursor))
++			return true;
++	return !cursor.entry->bo;
++}
++
+ /**
+  * amdgpu_vm_pt_sibling - go to sibling node
+  *

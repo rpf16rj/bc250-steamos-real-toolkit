@@ -7657,6 +7657,8 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
     runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$REAL_USER")/bus" APPIMAGE="$img" "$img" --install-desktop >/dev/null 2>&1 || \
         print_info "Desktop entry step skipped."
     runuser -u "$REAL_USER" -- mkdir -p "$REAL_HOME/Games/PS5"
+    kyty_user_copy "$img"
+    kyty_game_env_defaults "$img"
 
     print_success "KytyPS5-Native ${tag} installed. REBOOT (kernel params + render group)."
     print_info "Put each game in its own folder under ~/Games/PS5, then use 'Sync PS5 games to Steam'."
@@ -7664,11 +7666,106 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
 }
 
 kyty_sync_shortcuts() {
-    print_step "KYTY" "Add ~/Games/PS5 games to Steam (upstream --add-shortcuts)"
+    print_step "KYTY" "Add PS5 games to Steam (upstream --add-shortcuts)"
     local img; img=$(kyty_appimage)
     [[ -n "$img" ]] || { print_error "KytyPS5-Native is not installed."; return 1; }
+    # Any folder works (SD card, second drive, ...); each game in its own
+    # subfolder or as a .zar. Upstream --prune only drops shortcuts whose game
+    # is missing INSIDE the folder synced, so several folders can coexist.
+    local dir default="$REAL_HOME/Games/PS5"
+    echo -e "  ${DIM}  Each game in its own subfolder (or a .zar) of the folder you choose.${RESET}"
+    read -erp "  Games folder [Enter = ${default/#$REAL_HOME/\~}]: " dir
+    dir="${dir:-$default}"
+    dir="${dir/#\~/$REAL_HOME}"
+    dir="${dir%/}"
+    [[ -d "$dir" ]] || { print_error "Folder not found: $dir"; return 1; }
+    runuser -u "$REAL_USER" -- test -r "$dir" -a -x "$dir" || {
+        print_error "$REAL_USER cannot read $dir (check permissions / mount)."; return 1; }
     print_info "Steam is stopped while shortcuts are written and started again afterwards."
-    runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$REAL_USER")/bus" APPIMAGE="$img" "$img" --add-shortcuts "$REAL_HOME/Games/PS5" --prune
+    runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$REAL_USER")/bus" APPIMAGE="$img" "$img" --add-shortcuts "$dir" --prune
+    kyty_user_copy "$img"
+    kyty_game_env_defaults "$img" "$dir"
+}
+
+# The Proton upstream's HLX (Helix FSR4/DLSS) helper should use. Upstream only
+# looks at the CachyOS package path (/usr/share/steam/...) or Steam's
+# "Proton 11.0"; the toolkit installs proton-cachyos-native-bc250 per user.
+kyty_hlx_proton() {
+    local p="$STEAM_COMPAT_DIR/proton-cachyos-native-bc250/files"
+    [[ -x "$p/bin/wine" ]] && echo "$p"
+    return 0
+}
+
+# Upstream copies its program to ~/.local/share/KytyPS5-Native/appimage on the
+# first run of a new version. The nightly ships kytyps5-setup-helix-dlss.sh
+# without +x, which breaks --setup-helix-dlss and makes the first-start DLSS
+# setup skip silently — fix the mode on that copy (re-done after updates).
+kyty_user_copy() {
+    local img=$1
+    local copy="$REAL_HOME/.local/share/KytyPS5-Native/appimage"
+    runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" "$img" --emulator --help >/dev/null 2>&1 || true
+    [[ -f "$copy/kytyps5-setup-helix-dlss.sh" ]] && chmod +x "$copy/kytyps5-setup-helix-dlss.sh"
+    return 0
+}
+
+# Per-game env file (~/.config/KytyPS5-Native/env/<title id>). Steam launch
+# options can't carry env vars: kytyps5-run.sh re-execs through systemd-run,
+# which passes only HOME and DISPLAY, then reads this file. Only keys that are
+# missing are appended — a user edit (e.g. RADV_DIRECTMESH=0) is kept.
+kyty_game_env_defaults() {
+    local img=$1 gamesdir=${2:-$REAL_HOME/Games/PS5} proton game param title f added=0
+    proton=$(kyty_hlx_proton)
+    local envdir="$REAL_HOME/.config/KytyPS5-Native/env"
+    runuser -u "$REAL_USER" -- mkdir -p "$envdir"
+    shopt -s nullglob
+    for game in "$gamesdir"/*; do
+        if [[ -d "$game" ]]; then
+            param=$(cat "$game/sce_sys/param.json" 2>/dev/null)
+        elif [[ "$game" == *.zar || "$game" == *.ZAR ]]; then
+            param=$(runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" "$img" --emulator --zar-cat "$game" sce_sys/param.json 2>/dev/null)
+        else
+            continue
+        fi
+        title=$(grep -o '"titleId" *: *"[^"]*"' <<<"$param" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+        title=${title:-$(basename "$game" .zar)}
+        f="$envdir/$title"
+        local -a want=("RADV_DIRECTMESH=1")
+        [[ -n "$proton" ]] && want+=("KYTY_HLX_PROTON=$proton")
+        local kv
+        for kv in "${want[@]}"; do
+            grep -qE "^[[:space:]]*${kv%%=*}=" "$f" 2>/dev/null && continue
+            [[ -f "$f" ]] || printf '# %s — read by kytyps5-run.sh (Steam launch-option env vars are dropped)\n' \
+                "$(basename "$game")" > "$f"
+            printf '%s\n' "$kv" >> "$f"
+            added=$((added + 1))
+        done
+        [[ -f "$f" ]] && chown "$REAL_USER:$REAL_USER" "$f"
+    done
+    shopt -u nullglob
+    chown "$REAL_USER:$REAL_USER" "$envdir"
+    if (( added )); then
+        print_success "Per-game settings written to ~/.config/KytyPS5-Native/env (DirectMesh, Helix Proton)."
+    fi
+    [[ -n "$proton" ]] || print_info "proton-cachyos-native-bc250 not installed — Helix (HLX FSR4/DLSS) needs it (Proton menu)."
+}
+
+kyty_setup_helix_dlss() {
+    print_step "KYTY" "Helix DLSS setup (one time — builds HLX DLSS from NVIDIA's DLL)"
+    local img; img=$(kyty_appimage)
+    [[ -n "$img" ]] || { print_error "KytyPS5-Native is not installed."; return 1; }
+    local proton; proton=$(kyty_hlx_proton)
+    [[ -n "$proton" ]] || { print_error "Needs proton-cachyos-native-bc250 (install it from the Proton menu first)."; return 1; }
+    kyty_user_copy "$img"
+    local script="$REAL_HOME/.local/share/KytyPS5-Native/appimage/kytyps5-setup-helix-dlss.sh"
+    [[ -f "$script" ]] || { print_error "This KytyPS5 build has no Helix DLSS setup."; return 1; }
+    echo -e "  ${DIM}  HelixSR's setup downloads NVIDIA's DLSS DLL (NVIDIA license) and may fetch a${RESET}"
+    echo -e "  ${DIM}  portable Python (~67 MB). Takes several minutes. FSR4 works without this step.${RESET}"
+    echo -e "  ${DIM}  At the end it lists your Steam PC games (HelixSR for Proton games) — just press${RESET}"
+    echo -e "  ${DIM}  Enter to skip; PS5 games don't need it.${RESET}"
+    confirm "Run the Helix DLSS setup now?" || return 0
+    runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" KYTY_HLX_PROTON="$proton" bash "$script" || {
+        fail_with_log "Helix DLSS setup failed — log: ~/.local/share/KytyPS5-Native/hlx/logs/" "KytyPS5 — Helix"; return 1; }
+    print_success "HLX DLSS ready — pick it in the game's PS-button menu."
 }
 
 run_kyty_status() {
@@ -7937,13 +8034,14 @@ run_emulators_menu() {
         echo -e "  ${DIM}BC-250-tuned emulators + the generic EmuDeck suite. Games/firmware are never included.${RESET}"
         echo ""
         print_item "1" "KytyPS5-Native"             "PS5 emulator (MastaG bc250 nightly) — status: $(kyty_installed && echo installed || echo "not installed")"
-        print_item "2" "Sync PS5 games to Steam"     "~/Games/PS5 → Steam shortcuts with artwork"
+        print_item "2" "Sync PS5 games to Steam"     "~/Games/PS5 or a folder you choose → Steam shortcuts with artwork"
         print_item "3" "KytyPS5 Status"              "Release, kernel params, upstream --doctor"
         print_item "4" "Revert KytyPS5"              "Remove helper + kernel params + AppImage (keeps saves)"
         print_item "5" "Lichii BC-250"               "Zelda OoT Switch 2 native — status: $(lichii_installed && echo installed || echo "not installed")"
         print_item "6" "Lichii Game Shortcut"        "ROM path (.nup/folder) → Linux menu + Steam shortcut"
         print_item "7" "Revert Lichii"               "Remove Lichii via upstream uninstaller"
         print_item "8" "EmuDeck Installer"           "Download official installer to Desktop (all other emulators)"
+        print_item "9" "KytyPS5 Helix DLSS setup"    "One-time HLX DLSS build (FSR4 needs no setup)"
         print_item "0" "Back" ""
         echo ""
         echo -e "  ${BOLD}${CYAN}═════════════════════════════════════════════════════════════════════${RESET}"
@@ -7958,6 +8056,7 @@ run_emulators_menu() {
             6) lichii_game_shortcut;  press_enter ;;
             7) revert_lichii;         press_enter ;;
             8) install_emudeck;       press_enter ;;
+            9) kyty_setup_helix_dlss; press_enter ;;
             0) return 0 ;;
             *)
                 print_error "Invalid selection: '$emu_choice'"
