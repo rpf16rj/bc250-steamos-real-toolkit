@@ -7,6 +7,33 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
+## v1.14.0 — 2026-12-06
+
+**KytyPS5-Native — jogos de mundo aberto com streaming (GTA VI) agora estáveis:**
+
+- **Kernel: patches de VM do KytyPS5 do MastaG portados para o kernel 7.2.7**
+  (linux-cachyos-bc250 0032–0038 + 0040) — flush de TLB adiado, flush de VM ao
+  vivo, restos de mapeamentos divididos/huge pages mantidos. Corrige o jogo
+  fechando com "exit 70" / travamento de GPU após alguns minutos em jogos com
+  streaming; o GTA VI rodou 30 min sem travar no Modo Jogo. Entram no Combined
+  Fix (patches GFX1013) no 7.2.7; o Kyty liga os recursos sozinho e os outros
+  jogos não são afetados. **Reconstrua o Combined Fix para recebê-los.**
+- **Helix (HLX FSR 4 / DLSS) e geração de quadros agora funcionam** — o Kyty
+  só procurava o Proton onde o CachyOS o instala; "Sync PS5 games to Steam"
+  agora aponta cada jogo para o `proton-cachyos-native-bc250` do toolkit.
+- **`RADV_DIRECTMESH=1` agora chega ao emulador** — o lançador do Kyty descarta
+  variáveis das opções de inicialização da Steam; o sync passa a gravá-las em
+  `~/.config/KytyPS5-Native/env/<title id>` de cada jogo (suas edições são
+  mantidas).
+- **Novo: Emulators → 9 "KytyPS5 Helix DLSS setup"** — compila o HLX DLSS uma
+  vez (esta versão do Kyty vem com o script de setup sem permissão de execução;
+  o toolkit corrige, o que também reativa o setup automático na 1ª abertura).
+- **"Sync PS5 games to Steam" pergunta a pasta dos jogos** — Enter mantém
+  `~/Games/PS5`, ou digite outro caminho (cartão SD, segundo disco…). Dá para
+  sincronizar várias pastas, uma de cada vez; cada uma mantém seus atalhos.
+- Dica: o idioma do sistema PS5 vai depois do caminho do jogo nas opções de
+  inicialização do atalho, ex.: `--console-language=17` (Português do Brasil).
+
 ## v1.13.0 — 2026-12-06
 
 > 🛑 **Não atualize para o SteamOS 3.10 Preview (kernel 7.3.x).** Os jogos
