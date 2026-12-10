@@ -1,0 +1,655 @@
+BC-250: per-frame HDR10+ dynamic metadata from gamescope (GAMESCOPE_HDR10PLUS_DYNAMIC=1)
+
+Source: van-i0 gist 8bad4c9024ca6a77bb5a27de20ed5b72, revision b9e5681
+  (gamescope-0001-hdr10plus-dynamic.patch, written against gamescope 3.17.0),
+  linked from MastaG/linux-cachyos-bc250 PR #25. Fetched 2026-12-10.
+Rebased onto ValveSoftware/gamescope tag 3.16.30.1 (d93118d), the version
+SteamOS 3.9 ships; the code is unchanged, only hunk offsets/context moved.
+
+GPU histogram of the composited PQ frame (cs_hdr_stats.comp), rate-limited,
+written as a 27-byte HDR10+ VSIF to the connector blob property
+BC250_HDR10PLUS_VSIF (kernel patch 0020-bc250-hdr10plus-vsif). Inactive
+without the env var or without the property.
+
+diff --git a/src/Backends/DRMBackend.cpp b/src/Backends/DRMBackend.cpp
+index 9aaab7b..4489db9 100644
+--- a/src/Backends/DRMBackend.cpp
++++ b/src/Backends/DRMBackend.cpp
+@@ -131,6 +131,8 @@ struct drm_t {
+ 	struct liftoff_layer *lo_layers[ k_nMaxLayers ];
+ 
+ 	std::shared_ptr<gamescope::BackendBlob> sdr_static_metadata;
++	std::shared_ptr<gamescope::BackendBlob> bc250_h10p_blob;
++	std::array<uint8_t, 27> bc250_h10p_payload{};
+ 
+ 	struct drm_state_t {
+ 		std::shared_ptr<gamescope::BackendBlob> mode_id;
+@@ -387,6 +389,7 @@ namespace gamescope
+ 			std::optional<CDRMAtomicProperty> content_type; // "content type" with space!
+ 			std::optional<CDRMAtomicProperty> panel_orientation; // "panel orientation" with space!
+ 			std::optional<CDRMAtomicProperty> HDR_OUTPUT_METADATA;
++			std::optional<CDRMAtomicProperty> BC250_HDR10PLUS_VSIF;
+ 			std::optional<CDRMAtomicProperty> vrr_capable;
+ 			std::optional<CDRMAtomicProperty> EDID;
+ 			std::optional<CDRMAtomicProperty> Broadcast_RGB;
+@@ -2463,6 +2466,7 @@ namespace gamescope
+ 			m_Props.content_type             = CDRMAtomicProperty::Instantiate( "content type",           this, *rawProperties );
+ 			m_Props.panel_orientation        = CDRMAtomicProperty::Instantiate( "panel orientation",      this, *rawProperties );
+ 			m_Props.HDR_OUTPUT_METADATA      = CDRMAtomicProperty::Instantiate( "HDR_OUTPUT_METADATA",    this, *rawProperties );
++			m_Props.BC250_HDR10PLUS_VSIF     = CDRMAtomicProperty::Instantiate( "BC250_HDR10PLUS_VSIF",   this, *rawProperties );
+ 			m_Props.vrr_capable              = CDRMAtomicProperty::Instantiate( "vrr_capable",            this, *rawProperties );
+ 			m_Props.EDID                     = CDRMAtomicProperty::Instantiate( "EDID",                   this, *rawProperties );
+ 			m_Props.Broadcast_RGB            = CDRMAtomicProperty::Instantiate( "Broadcast RGB",          this, *rawProperties );
+@@ -2839,10 +2843,25 @@ namespace gamescope
+ 			pInfoframe->display_primaries[2].y = color_xy_to_u16( m_Mutable.DisplayColorimetry.primaries.b.y );
+ 			pInfoframe->white_point.x = color_xy_to_u16( m_Mutable.DisplayColorimetry.white.x );
+ 			pInfoframe->white_point.y = color_xy_to_u16( m_Mutable.DisplayColorimetry.white.y );
++			// BC-250: with GAMESCOPE_HDR10PLUS_DYNAMIC the static metadata is the display's real range (from the
++			// display script: peak for mastering max and MaxCLL, full-screen level for MaxFALL).
++			const bool bH10PRange = getenv( "GAMESCOPE_HDR10PLUS_DYNAMIC" ) != nullptr;
++			if ( bH10PRange )
++			{
++				pInfoframe->max_display_mastering_luminance = m_Mutable.HDR.uMaxContentLightLevel;
++				pInfoframe->max_cll = m_Mutable.HDR.uMaxContentLightLevel;
++				pInfoframe->max_fall = uDefaultInfoframeLuminances;
++			}
++			else
++			{
+ 			pInfoframe->max_display_mastering_luminance = uDefaultInfoframeLuminances;
++			}
+ 			pInfoframe->min_display_mastering_luminance = m_Mutable.HDR.uMinContentLightLevel;
++			if ( !bH10PRange )
++			{
+ 			pInfoframe->max_cll = uDefaultInfoframeLuminances;
+ 			pInfoframe->max_fall = uDefaultInfoframeLuminances;
++			}
+ 			pInfoframe->eotf = HDMI_EOTF_ST2084;
+ 
+ 			m_Mutable.HDR.pDefaultMetadataBlob = GetBackend()->CreateBackendBlob( defaultHDRMetadata );
+@@ -3225,7 +3244,8 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
+ 			pHDRMetadata = drm->pConnector->GetHDRInfo().pDefaultMetadataBlob.get();
+ 
+ 			wlserver_vk_swapchain_feedback* pFeedback = steamcompmgr_get_base_layer_swapchain_feedback();
+-			if ( pFeedback && pFeedback->hdr_metadata_blob != nullptr )
++			static const bool s_bIgnoreAppHDR = getenv( "GAMESCOPE_HDR10PLUS_DYNAMIC" ) != nullptr;
++			if ( !s_bIgnoreAppHDR && pFeedback && pFeedback->hdr_metadata_blob != nullptr )
+ 				pHDRMetadata = pFeedback->hdr_metadata_blob.get();
+ 			uColorimetry = DRM_MODE_COLORIMETRY_BT2020_RGB;
+ 		}
+@@ -3386,6 +3406,24 @@ int drm_prepare( struct drm_t *drm, bool async, const struct FrameInfo_t *frameI
+ 		if ( drm->pConnector->GetProperties().HDR_OUTPUT_METADATA )
+ 			drm->pConnector->GetProperties().HDR_OUTPUT_METADATA->SetPendingValue( drm->req, pHDRMetadata ? pHDRMetadata->GetBlobValue() : 0lu, bForceInRequest );
+ 
++		if ( drm->pConnector->GetProperties().BC250_HDR10PLUS_VSIF )
++		{
++			// BC-250: per-frame HDR10+ VSIF payload measured by the compositor (0 = fall back to the module's fixed one)
++			uint64_t ulH10PBlob = 0;
++			std::array<uint8_t, 27> h10p;
++			if ( bWantsHDR10 && vulkan_get_hdr10plus_payload( h10p.data() ) )
++			{
++				if ( !drm->bc250_h10p_blob || h10p != drm->bc250_h10p_payload )
++				{
++					drm->bc250_h10p_blob = GetBackend()->CreateBackendBlob( h10p );
++					drm->bc250_h10p_payload = h10p;
++				}
++				if ( drm->bc250_h10p_blob )
++					ulH10PBlob = drm->bc250_h10p_blob->GetBlobValue();
++			}
++			drm->pConnector->GetProperties().BC250_HDR10PLUS_VSIF->SetPendingValue( drm->req, ulH10PBlob, bForceInRequest );
++		}
++
+ 		if ( drm->pConnector->GetProperties().content_type )
+ 			drm->pConnector->GetProperties().content_type->SetPendingValue( drm->req, DRM_MODE_CONTENT_TYPE_GAME, bForceInRequest );
+ 
+diff --git a/src/meson.build b/src/meson.build
+index ae3ac16..7783119 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -71,6 +71,7 @@ shader_src = [
+   'shaders/cs_nis_fp16.comp',
+   'shaders/cs_rgb_to_nv12.comp',
+   'shaders/cs_sgsr.comp',
++  'shaders/cs_hdr_stats.comp',
+ ]
+ 
+ spirv_shaders = glsl_generator.process(shader_src)
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index 54e4efc..3fc7c87 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -50,6 +50,7 @@
+ #include "cs_nis_fp16.h"
+ #include "cs_rgb_to_nv12.h"
+ #include "cs_sgsr.h"
++#include "cs_hdr_stats.h"
+ 
+ #define A_CPU
+ #include "shaders/ffx_a.h"
+@@ -795,7 +796,7 @@ bool CVulkanDevice::createLayouts()
+ 	for (auto& sampler : ycbcrSamplers)
+ 		sampler = m_ycbcrSampler;
+ 
+-	std::array<VkDescriptorSetLayoutBinding, 7 > layoutBindings = {
++	std::array<VkDescriptorSetLayoutBinding, 8 > layoutBindings = {
+ 		VkDescriptorSetLayoutBinding {
+ 			.binding = 0,
+ 			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+@@ -839,6 +840,12 @@ bool CVulkanDevice::createLayouts()
+ 			.descriptorCount = VKR_LUT3D_COUNT,
+ 			.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+ 		},
++		VkDescriptorSetLayoutBinding {
++			.binding = 7,
++			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++			.descriptorCount = 1,
++			.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++		},
+ 	};
+ 
+ 	VkDescriptorSetLayoutCreateInfo descriptorSetLayoutCreateInfo =
+@@ -918,7 +925,7 @@ bool CVulkanDevice::createPools()
+ 
+ 	res = vk.GetPhysicalDeviceImageFormatProperties2( physDev(), &imageFormatInfo, &imageFormatProps );
+ 
+-	VkDescriptorPoolSize poolSizes[3] {
++	VkDescriptorPoolSize poolSizes[4] {
+ 		{
+ 			VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+ 			uint32_t(m_descriptorSets.size()),
+@@ -931,6 +938,10 @@ bool CVulkanDevice::createPools()
+ 			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+ 			uint32_t(m_descriptorSets.size()) * (((ycbcrProps.combinedImageSamplerDescriptorCount + 1) * VKR_SAMPLER_SLOTS) + (2 * VKR_LUT3D_COUNT)),
+ 		},
++		{
++			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++			uint32_t(m_descriptorSets.size()),
++		},
+ 	};
+ 	
+ 	VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {
+@@ -985,6 +996,7 @@ bool CVulkanDevice::createShaders()
+ 	}
+ 	SHADER(RGB_TO_NV12, cs_rgb_to_nv12);
+ 	SHADER(SGSR, cs_sgsr);
++	SHADER(HDRSTATS, cs_hdr_stats);
+ #undef SHADER
+ 
+ 	for (uint32_t i = 0; i < shaderInfos.size(); i++)
+@@ -1066,6 +1078,33 @@ bool CVulkanDevice::createScratchResources()
+ 		return false;
+ 	}
+ 
++	// BC-250: HDR10+ stats buffer (512-bin histogram + peak), host visible, read back by the CPU.
++	{
++		VkBufferCreateInfo sbi = {
++			.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++			.size = 4096,
++			.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
++		};
++		if ( vk.CreateBuffer( device(), &sbi, nullptr, &m_hdrStatsBuffer ) == VK_SUCCESS )
++		{
++			VkMemoryRequirements smr;
++			vk.GetBufferMemoryRequirements( device(), m_hdrStatsBuffer, &smr );
++			uint32_t sti = findMemoryType( VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, smr.memoryTypeBits );
++			if ( sti != ~0u )
++			{
++				VkMemoryAllocateInfo sai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = smr.size, .memoryTypeIndex = sti };
++				if ( vk.AllocateMemory( device(), &sai, nullptr, &m_hdrStatsMemory ) == VK_SUCCESS &&
++					 vk.BindBufferMemory( device(), m_hdrStatsBuffer, m_hdrStatsMemory, 0 ) == VK_SUCCESS &&
++					 vk.MapMemory( device(), m_hdrStatsMemory, 0, VK_WHOLE_SIZE, 0, (void**)&m_hdrStatsData ) == VK_SUCCESS )
++					memset( m_hdrStatsData, 0, 4096 );
++				else
++					m_hdrStatsData = nullptr;
++			}
++		}
++		if ( !m_hdrStatsData )
++			vk_log.errorf( "hdr10plus: stats buffer unavailable" );
++	}
++
+ 	VkSemaphoreTypeCreateInfo timelineCreateInfo = {
+ 		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+ 		.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+@@ -1216,6 +1255,7 @@ void CVulkanDevice::compileAllPipelines(std::stop_token st)
+ 	SHADER(NIS, 1, 1, 1);
+ 	SHADER(RGB_TO_NV12, 1, 1, 1);
+ 	SHADER(SGSR, 1, 1, 1);
++	SHADER(HDRSTATS, 1, 1, 1);
+ #undef SHADER
+ 
+ 	for (auto& info : pipelineInfos) {
+@@ -1708,7 +1748,8 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
+ 
+ 	VkDescriptorSet descriptorSet = m_device->descriptorSet( this );
+ 
+-	std::array<VkWriteDescriptorSet, 7> writeDescriptorSets;
++	std::array<VkWriteDescriptorSet, 8> writeDescriptorSets;
++	VkDescriptorBufferInfo hdrStatsInfo = { m_device->hdrStatsBuffer() ? m_device->hdrStatsBuffer() : m_device->m_uploadBuffer, 0, VK_WHOLE_SIZE };
+ 	std::array<VkDescriptorImageInfo, VKR_SAMPLER_SLOTS> imageDescriptors = {};
+ 	std::array<VkDescriptorImageInfo, VKR_SAMPLER_SLOTS> ycbcrImageDescriptors = {};
+ 	std::array<VkDescriptorImageInfo, VKR_TARGET_SLOTS> targetDescriptors = {};
+@@ -1786,6 +1827,16 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
+ 		.pImageInfo = lut3DDescriptor.data(),
+ 	};
+ 
++	writeDescriptorSets[7] = {
++		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++		.dstSet = descriptorSet,
++		.dstBinding = 7,
++		.dstArrayElement = 0,
++		.descriptorCount = 1,
++		.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++		.pBufferInfo = &hdrStatsInfo,
++	};
++
+ 	scratchDescriptor.buffer = m_device->m_uploadBuffer;
+ 	scratchDescriptor.offset = m_renderBufferOffset;
+ 	scratchDescriptor.range = VK_WHOLE_SIZE;
+@@ -4307,6 +4358,206 @@ namespace
+ 
+ ReshadeEffectPipeline *g_pLastReshadeEffect = nullptr;
+ 
++// ---------------------------------------------------------------------------
++// BC-250: per-frame HDR10+ metadata. The PQ output is blitted (nearest, raw) into a small
++// mappable texture each frame; one frame later the CPU reads it back, builds a maxRGB
++// histogram and turns it into an HDR10+ VSIF payload (average + 9 percentiles).
++// ---------------------------------------------------------------------------
++#include <mutex>
++#include <cmath>
++#include <chrono>
++namespace
++{
++	constexpr uint32_t k_uH10PW = 480, k_uH10PH = 270, k_uH10PTile = 8;
++
++	struct H10PState
++	{
++		gamescope::Rc<CVulkanTexture> tex[2];
++		uint64_t seq[2] = { 0, 0 };
++		bool pending[2] = { false, false };
++		int idx = 0;
++		uint32_t fmt = 0;
++		float avg = -1.0f;
++		float pct[9] = {};
++		float p999 = 0.0f, peak = 0.0f, peakSm = -1.0f, p999Sm = -1.0f;
++		float nits[1024];
++		bool lutInit = false;
++		uint64_t frames = 0;
++		double srcPixels = 0.0;
++	} g_h10p;
++
++	std::mutex g_h10pMutex;
++	std::array<uint8_t, 27> g_h10pPayload{};
++	bool g_h10pValid = false;
++
++	bool h10p_enabled()
++	{
++		static const bool b = getenv( "GAMESCOPE_HDR10PLUS_DYNAMIC" ) != nullptr;
++		return b;
++	}
++
++	float h10p_pq_to_nits( float e )
++	{
++		const float m1 = 0.1593017578125f, m2 = 78.84375f, c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
++		float p = powf( e, 1.0f / m2 );
++		float num = std::max( p - c1, 0.0f );
++		float den = c2 - c3 * p;
++		return 10000.0f * powf( num / den, 1.0f / m1 );
++	}
++
++	void h10p_invalidate()
++	{
++		std::lock_guard<std::mutex> l( g_h10pMutex );
++		g_h10pValid = false;
++		g_h10p.avg = -1.0f;
++	}
++
++	void h10p_consume( uint32_t *buf )
++	{
++		const auto t0 = std::chrono::steady_clock::now();
++		if ( !g_h10p.lutInit )
++		{
++			for ( int i = 0; i < 1024; i++ )
++				g_h10p.nits[i] = h10p_pq_to_nits( i / 1023.0f );
++			g_h10p.lutInit = true;
++		}
++		// buf: 512 bins of maxRGB in PQ-code space (sparse pixel samples), then the peak PQ code (10-bit).
++		uint32_t hist[512];
++		memcpy( hist, buf, sizeof( hist ) );
++		const uint32_t maxPeak = std::min<uint32_t>( buf[512], 1023u );
++		memset( buf, 0, 4096 );
++
++		double total = 0.0, sum = 0.0;
++		float binNits[512];
++		for ( int i = 0; i < 512; i++ )
++		{
++			binNits[i] = g_h10p.nits[ ( i * 1023 + 255 ) / 511 ];
++			total += hist[i];
++			sum += double( hist[i] ) * binNits[i];
++		}
++		if ( total < 1.0 )
++			return;
++		float avg = float( sum / total );
++		static const double k_pcts[9] = { 1, 5, 10, 25, 50, 75, 90, 95, 99 };
++		float pct[9];
++		double cum = 0.0;
++		int pi = 0;
++		float p999 = binNits[511];
++		bool got999 = false;
++		for ( int i = 0; i < 512; i++ )
++		{
++			cum += hist[i];
++			while ( pi < 9 && cum >= total * k_pcts[pi] / 100.0 )
++				pct[pi++] = binNits[i];
++			if ( !got999 && cum >= total * 0.999 ) { p999 = binNits[i]; got999 = true; }
++		}
++		while ( pi < 9 )
++			pct[pi++] = binNits[511];
++		g_h10p.peak = g_h10p.nits[maxPeak];
++		g_h10p.p999 = p999;
++
++		// Smoothed copies (peak is jumpy: sparkles come and go), in the log10 domain, quick attack / slow release.
++		{
++			auto sm = []( float &state, float v, float up, float down ) {
++				float lv = log10f( std::max( v, 1.0f ) );
++				if ( state < 0.0f ) state = lv;
++				else state += ( lv > state ? up : down ) * ( lv - state );
++			};
++			sm( g_h10p.peakSm, g_h10p.peak, 0.25f, 0.05f );
++			sm( g_h10p.p999Sm, g_h10p.p999, 0.25f, 0.08f );
++		}
++
++		// Light temporal smoothing so single odd frames don't make the TV curve jump.
++		const float a = 0.5f;
++		if ( g_h10p.avg < 0.0f )
++		{
++			g_h10p.avg = avg;
++			for ( int i = 0; i < 9; i++ ) g_h10p.pct[i] = pct[i];
++		}
++		else
++		{
++			g_h10p.avg += a * ( avg - g_h10p.avg );
++			for ( int i = 0; i < 9; i++ ) g_h10p.pct[i] += a * ( pct[i] - g_h10p.pct[i] );
++		}
++
++		// Live-tunable scale: ~/.config/gamescope/hdr10plus-scale (a float, default 1.0), re-read every ~30 frames.
++		static float s_scale = 1.0f;
++		static bool s_off = false;
++		static float s_top = 99.0f;
++		if ( g_h10p.frames % 30 == 0 )
++		{
++			const char *home = getenv( "HOME" );
++			if ( home )
++			{
++				char path[512];
++				snprintf( path, sizeof( path ), "%s/.config/gamescope/hdr10plus-scale", home );
++				float v = 1.0f, tp = 99.0f;
++				FILE *sf = fopen( path, "r" );
++				if ( sf ) { int nr = fscanf( sf, "%f %f", &v, &tp ); if ( nr < 1 ) v = 1.0f; if ( nr < 2 ) tp = 99.0f; fclose( sf ); }
++				s_top = tp;
++				s_off = v <= 0.0f;	// 0 = dynamic metadata off (kernel falls back to the fixed payload)
++				s_scale = std::clamp( v, 0.1f, 8.0f );
++			}
++		}
++		const float k = s_scale;
++		auto code = [k]( float nits ) -> uint8_t { return (uint8_t)std::clamp( (int)lroundf( nits * k / 16.0f ), 0, 255 ); };
++		std::array<uint8_t, 27> p = {
++			0x8b, 0x84, 0x90,		// OUI
++			0x7e,					// version 1, target 992 nits (the most the field can carry)
++			code( g_h10p.avg ),		// average maxRGB, nits/16
++		};
++		uint8_t prev = 0;
++		for ( int i = 0; i < 9; i++ )
++		{
++			float pv = g_h10p.pct[i];
++			if ( i == 8 && s_top > 99.5f ) pv = std::max( pv, powf( 10.0f, s_top >= 100.0f ? g_h10p.peakSm : g_h10p.p999Sm ) );
++			prev = std::max( prev, code( pv ) );
++			p[5 + i] = prev;
++		}
++		static const uint8_t k_tail[13] = { 0x90, 0x00, 0x00, 0x1a, 0x33, 0x4d, 0x67, 0x80, 0x9a, 0xb3, 0xcd, 0xe7, 0x40 };
++		memcpy( &p[14], k_tail, sizeof( k_tail ) );
++
++		{
++			// Rate-limit what reaches the display: every change makes the kernel rebuild the info frames,
++			// and on an animated UI (Steam home screen) that came every few frames and the HDMI link
++			// through the DP->HDMI converter dropped (black screen, artefacts). Publish only a change big
++			// enough to matter (>= 3 codes = 48 nits on some byte), at most once per second; a large
++			// rise (>= 20 codes = 320 nits) gets through after 250 ms so bright highlights are not clipped.
++			static auto s_lastPub = std::chrono::steady_clock::time_point{};
++			std::lock_guard<std::mutex> l( g_h10pMutex );
++			const auto now = std::chrono::steady_clock::now();
++			const double sinceMs = std::chrono::duration<double, std::milli>( now - s_lastPub ).count();
++			int maxDiff = 0, maxRise = 0;
++			for ( int i = 4; i < 14; i++ )
++			{
++				int d = (int)p[i] - (int)g_h10pPayload[i];
++				maxDiff = std::max( maxDiff, std::abs( d ) );
++				maxRise = std::max( maxRise, d );
++			}
++			const bool first = !g_h10pValid;
++			const bool publish = first || ( maxDiff >= 3 && sinceMs >= 1000.0 ) || ( maxRise >= 20 && sinceMs >= 250.0 );
++			if ( publish )
++			{
++				g_h10pPayload = p;
++				s_lastPub = now;
++			}
++			g_h10pValid = !s_off;
++		}
++		if ( ++g_h10p.frames % 300 == 1 )
++			fprintf( stderr, "[hdr10plus] cpu=%.0fus scale=%.2f top=%.1f peak=%.0f p99.9=%.0f avg=%.0f p1=%.0f p50=%.0f p90=%.0f p99=%.0f nits -> payload %02x %02x %02x..%02x\n",
++				std::chrono::duration<double, std::micro>( std::chrono::steady_clock::now() - t0 ).count(), k, s_top, g_h10p.peak, g_h10p.p999, g_h10p.avg, g_h10p.pct[0], g_h10p.pct[4], g_h10p.pct[6], g_h10p.pct[8], p[3], p[4], p[5], p[13] );
++	}
++}
++
++bool vulkan_get_hdr10plus_payload( uint8_t out[27] )
++{
++	std::lock_guard<std::mutex> l( g_h10pMutex );
++	if ( !g_h10pValid )
++		return false;
++	memcpy( out, g_h10pPayload.data(), 27 );
++	return true;
++}
++
+ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pPipewireTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride, bool increment, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer )
+ {
+ 	EOTF outputTF = frameInfo->outputEncodingEOTF;
+@@ -4546,6 +4797,66 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 		}
+ 	}
+ 
++	bool bH10PDispatched = false;
++	static uint32_t s_h10pTick = 0;
++	if ( h10p_enabled() && pOutputOverride == nullptr && outputTF == EOTF_PQ && g_device.hdrStatsData() && ( s_h10pTick++ % 3 ) == 0 )
++	{
++		// Read the previous result first (3 frames old, long finished), which also zeroes the buffer.
++		if ( g_h10p.pending[0] )
++		{
++			g_device.wait( g_h10p.seq[0], false );
++			g_h10p.pending[0] = false;
++			h10p_consume( g_device.hdrStatsData() );
++		}
++		const uint32_t fmt = compositeImage->drmFormat();
++		if ( g_h10p.fmt != fmt || !g_h10p.tex[0] )
++		{
++			// Tiny dummy target; the dispatch machinery wants one.
++			gamescope::Rc<CVulkanTexture> pTex = new CVulkanTexture();
++			CVulkanTexture::createFlags tf;
++			tf.bStorage = true;
++			tf.bSampled = true;
++			g_h10p.tex[0] = pTex->BInit( 8, 8, 1u, fmt, tf ) ? pTex : nullptr;
++			g_h10p.fmt = fmt;
++		}
++		if ( g_h10p.tex[0] )
++		{
++			BlitPushData_t constants( 1.0f );
++			cmdBuffer->uploadConstants<BlitPushData_t>( constants );
++			for ( uint32_t i = 0; i < EOTF_Count; i++ )
++				cmdBuffer->bindColorMgmtLuts( i, nullptr, nullptr );
++			// Prefer the game's own frame (internal resolution, before gamescope's upscale); else the composited output.
++			gamescope::Rc<CVulkanTexture> statsSrc = compositeImage;
++			uint32_t statsCs = GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ;
++			if ( frameInfo->layers.count() > 0 )
++			{
++				const auto &l0 = frameInfo->layers.get( 0 );
++				if ( l0.tex && !l0.tex->isYcbcr() &&
++					( l0.colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ || l0.colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB ) )
++				{
++					statsSrc = l0.tex;
++					statsCs = l0.colorspace;
++				}
++			}
++			cmdBuffer->bindPipeline( g_device.pipeline( SHADER_TYPE_HDRSTATS, 1, 0, 0, statsCs, EOTF_Count ) );
++			cmdBuffer->bindTexture( 0, statsSrc );
++			cmdBuffer->setTextureSrgb( 0, true );
++			cmdBuffer->setSamplerNearest( 0, true );
++			cmdBuffer->setSamplerUnnormalized( 0, false );
++			for ( uint32_t i = 1; i < VKR_SAMPLER_SLOTS; i++ )
++				cmdBuffer->bindTexture( i, nullptr );
++			cmdBuffer->bindTarget( g_h10p.tex[0] );
++			cmdBuffer->dispatch( div_roundup( statsSrc->width(), 32 ), div_roundup( statsSrc->height(), 32 ) );
++			VkMemoryBarrier hostBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
++			g_device.vk.CmdPipelineBarrier( cmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hostBarrier, 0, nullptr, 0, nullptr );
++			bH10PDispatched = true;
++		}
++	}
++	else if ( h10p_enabled() && pOutputOverride == nullptr && outputTF != EOTF_PQ )
++	{
++		h10p_invalidate();
++	}
++
+ 	if ( oTimingSlot )
+ 	{
+ 		// Keys are stable buffers so the accumulator can hash the pointer.
+@@ -4572,6 +4883,11 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 	}
+ 
+ 	uint64_t sequence = g_device.submit(std::move(cmdBuffer));
++	if ( bH10PDispatched )
++	{
++		g_h10p.seq[0] = sequence;
++		g_h10p.pending[0] = true;
++	}
+ 	if ( oTimingSlot )
+ 		g_CompositeTiming.pending.back().ulSeqNo = sequence;
+ 
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+index fa519db..387170b 100644
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -463,6 +463,10 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wl
+ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_bits( uint32_t width, uint32_t height, uint32_t contentWidth, uint32_t contentHeight, uint32_t drmFormat, CVulkanTexture::createFlags texCreateFlags, void *bits );
+ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb );
+ 
++// BC-250: latest per-frame HDR10+ VSIF payload (27 bytes) measured from the composited PQ output.
++// Only active when GAMESCOPE_HDR10PLUS_DYNAMIC is set. Returns false when there is none.
++bool vulkan_get_hdr10plus_payload( uint8_t out[27] );
++
+ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride = nullptr, bool increment = true, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer = nullptr );
+ void vulkan_wait( uint64_t ulSeqNo, bool bReset );
+ gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer );
+@@ -618,6 +622,7 @@ enum ShaderType {
+ 	SHADER_TYPE_NIS,
+ 	SHADER_TYPE_RGB_TO_NV12,
+ 	SHADER_TYPE_SGSR,
++	SHADER_TYPE_HDRSTATS,
+ 
+ 	SHADER_TYPE_COUNT
+ };
+@@ -859,6 +864,8 @@ public:
+ 	uint64_t completedSeqNo();
+ 	inline uint32_t generalQueueFamily() {return m_generalQueueFamily;}
+ 	inline VkBuffer uploadBuffer() {return m_uploadBuffer;}
++	inline VkBuffer hdrStatsBuffer() {return m_hdrStatsBuffer;}
++	inline uint32_t *hdrStatsData() {return m_hdrStatsData;}
+ 	inline VkPipelineLayout pipelineLayout() {return m_pipelineLayout;}
+ 	inline int drmRenderFd() {return m_drmRendererFd;}
+ 	inline bool supportsModifiers() {return m_bSupportsModifiers;}
+@@ -948,6 +955,9 @@ protected:
+ 	uint32_t m_currentDescriptorSet = 0;
+ 
+ 	VkBuffer m_uploadBuffer;
++	VkBuffer m_hdrStatsBuffer = VK_NULL_HANDLE;
++	VkDeviceMemory m_hdrStatsMemory = VK_NULL_HANDLE;
++	uint32_t *m_hdrStatsData = nullptr;
+ 	VkDeviceMemory m_uploadBufferMemory;
+ 	void *m_uploadBufferData;
+ 	uint32_t m_uploadBufferOffset = 0;
+diff --git a/src/shaders/cs_hdr_stats.comp b/src/shaders/cs_hdr_stats.comp
+new file mode 100644
+index 0000000..3f7b636
+--- /dev/null
++++ b/src/shaders/cs_hdr_stats.comp
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: BSD-2-Clause (same license as gamescope)
++#version 450
++
++// BC-250: HDR10+ per-frame stats. One thread samples one pixel (every STRIDE-th pixel of the game frame),
++// builds a workgroup-local histogram of maxRGB in PQ-code space, then adds it to the global buffer
++// (binding 7: 512 bins + peak code). The CPU reads ~2 KB back. No per-pixel pow() for PQ input.
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_scalar_block_layout : require
++
++#include "descriptor_set.h"
++
++layout(
++  local_size_x = 16,
++  local_size_y = 16,
++  local_size_z = 1) in;
++
++layout(binding = 0, scalar)
++uniform layers_t {
++    vec2 u_scale[VKR_MAX_LAYERS];
++    vec2 u_offset[VKR_MAX_LAYERS];
++    float u_opacity[VKR_MAX_LAYERS];
++    mat3x4 u_ctm[VKR_MAX_LAYERS];
++    uint u_borderMask;
++    uint u_frameId;
++    uint u_blur_radius;
++    uint u_shaderFilter;
++    uint u_alphaMode;
++    float u_linearToNits;
++    float u_nitsToLinear;
++    float u_itmSdrNits;
++    float u_itmTargetNits;
++    uint u_rotation;
++};
++
++layout(binding = 7, std430) buffer HdrStats {
++    uint hist[512];
++    uint peak; // max 10-bit PQ code
++} stats;
++
++const int STRIDE = 2;
++
++shared uint sh_hist[512];
++shared uint sh_peak;
++
++float nits_to_pq(float n) {
++    const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
++    float y = pow(clamp(n / 10000.0, 0.0, 1.0), m1);
++    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
++}
++
++void main() {
++    uint lid = gl_LocalInvocationIndex;
++    sh_hist[lid] = 0u;
++    sh_hist[lid + 256u] = 0u;
++    if (lid == 0u) sh_peak = 0u;
++    barrier();
++
++    ivec2 srcSize = textureSize(s_samplers[0], 0);
++    ivec2 p = ivec2(gl_GlobalInvocationID.xy) * STRIDE;
++    if (p.x < srcSize.x && p.y < srcSize.y) {
++        vec3 c = texelFetch(s_samplers[0], p, 0).rgb;
++        float m = max(c.r, max(c.g, c.b));
++        float pq = (get_layer_colorspace(0) == colorspace_scRGB) ? nits_to_pq(max(m, 0.0) * 80.0) : clamp(m, 0.0, 1.0);
++        atomicAdd(sh_hist[uint(pq * 511.0 + 0.5)], 1u);
++        atomicMax(sh_peak, uint(pq * 1023.0 + 0.5));
++    }
++    barrier();
++
++    uint a = sh_hist[lid];
++    uint b = sh_hist[lid + 256u];
++    if (a != 0u) atomicAdd(stats.hist[lid], a);
++    if (b != 0u) atomicAdd(stats.hist[lid + 256u], b);
++    if (lid == 0u) atomicMax(stats.peak, sh_peak);
++}

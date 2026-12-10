@@ -2862,6 +2862,8 @@ install_acpi_fix() {
     fi
 
     cp -f "$ACPI_FIX_CPIO_MASTER" "$ACPI_FIX_CPIO_BOOT"
+    # A rebuilt master lacks BC-250 Sleep's S3 table: its tool adds it to boot + master.
+    sleep_acpi_readd
 
     if grep -q '^GRUB_EARLY_INITRD_LINUX_CUSTOM=' "$GRUB_DEFAULT" 2>/dev/null; then
         sed -i 's|^GRUB_EARLY_INITRD_LINUX_CUSTOM=.*|GRUB_EARLY_INITRD_LINUX_CUSTOM="acpi_override.cpio"|' "$GRUB_DEFAULT"
@@ -2937,6 +2939,13 @@ run_revert_acpi_fix() {
     if ! acpi_fix_installed; then
         print_info "ACPI fix does not appear to be installed — nothing to revert."
         return 0
+    fi
+
+    if sleep_present; then
+        print_warning "BC-250 Sleep is installed and keeps its S3 table in this ACPI override."
+        print_warning "Removing the override without it breaks S3: BC-250 Sleep is removed first."
+        revert_bc250_sleep || return 1
+        sleep_present && { print_info "ACPI fix kept."; return 0; }
     fi
 
     if ! confirm "This will remove the ACPI override and self-heal services. Proceed?"; then
@@ -4707,9 +4716,33 @@ revert_fsr4_proton() {
 # mismatch returns non-zero and the caller falls back to a local build.
 # A Mesa that fails its checks is never installed: a broken RADV would take
 # down Game Mode (gamescope needs Vulkan), so the guard stays strict.
+# Mesh-mode menu answer -> build-mesa.sh flags. Default (Enter): Mesa main + MastaG's
+# current mesa-git series (unpinned); 1 = pinned stable MastaG set; 2 = lonewolf native mesh.
+gfx1013_mesh_flag() {
+    case "$1" in
+        2|n|N|native) print_info "Using native mesh shader mode." >&2; echo "--native-mesh" ;;
+        1|m|M|mastag) print_info "Using MastaG mesh shader mode (pinned Mesa)." >&2; echo "--mastag-mesh" ;;
+        *) print_info "Using MastaG on Mesa main (git, unpinned)." >&2; echo "--mastag-mesh --mesa-git" ;;
+    esac
+}
+
+# Builds Mesa with the chosen flags. Mesa main moves every day: when a --mesa-git build
+# fails (a MastaG patch that no longer applies, a new build dependency), the pinned
+# stable MastaG set is built instead, so the GPU is never left without the patched RADV.
+gfx1013_build_mesa() {
+    local mesa_dir=$1 mesh_flag=$2
+    runuser -u "$REAL_USER" -- bash -c "cd '$mesa_dir' && ./build-mesa.sh ${mesh_flag}" && return 0
+    [[ "$mesh_flag" == *--mesa-git* ]] || return 1
+    print_warning "Mesa main did not build with MastaG's current series; building the pinned stable MastaG set instead."
+    gfx1013_try_mesa_prebuilt "$mesa_dir" "--mastag-mesh" && return 0
+    runuser -u "$REAL_USER" -- bash -c "cd '$mesa_dir' && ./build-mesa.sh --mastag-mesh"
+}
+
 gfx1013_try_mesa_prebuilt() {
     local mesa_dir=$1 mesh_flag=$2
     [ "${BC250_NO_PREBUILT:-0}" = "1" ] && return 1
+    # Mesa main is built from source: no prebuilt matches an unpinned tree.
+    [[ "$mesh_flag" == *--mesa-git* ]] && return 1
     command -v curl >/dev/null || return 1
     command -v zstd >/dev/null || return 1
     local version mesa_ver mesh glibc_have asset base dl manifest glibc_need lowest pdir series phash p
@@ -4880,13 +4913,12 @@ install_gfx1013_fix() {
     echo -e "  ${DIM}     MESH+TASK, barycentrics, DGC and indexed draws. Opt-in per-game.${RESET}"
     echo -e "  ${DIM}  2) Native (lonewolf): Native MESH only on GFX10, no GFX10.3 spoof${RESET}"
     echo -e "  ${DIM}     MESH always available, no TASK shader support. No env var needed.${RESET}"
+    echo -e "  ${DIM}  3) MastaG on Mesa main: today's Mesa git + MastaG's current mesa-git series${RESET}"
+    echo -e "  ${DIM}     (DirectMesh, FSR4), unpinned; falls back to 1 if it does not build.${RESET}"
     echo ""
     local mesh_choice
-    read -rp "  Select mesh shader mode [1-MastaG/2-Native] (default 1): " mesh_choice
-    case "$mesh_choice" in
-        2|n|N|native) mesh_flag="--native-mesh"; print_info "Using native mesh shader mode." ;;
-        *) mesh_flag="--mastag-mesh"; print_info "Using MastaG mesh shader mode." ;;
-    esac
+    read -rp "  Select mesh shader mode [1-MastaG/2-Native/3-Mesa main] (default 3): " mesh_choice
+    mesh_flag=$(gfx1013_mesh_flag "$mesh_choice")
     echo ""
 
     if ! confirm "Continue with the GFX1013 compute queue fix?"; then
@@ -4951,7 +4983,7 @@ install_gfx1013_fix() {
         fi
 
         print_info "Step 7/7: Building Mesa/RADV (mesh: ${mesh_flag}) (this may take 10-15 minutes)..."
-        if ! runuser -u "$REAL_USER" -- bash -c "cd '$mesa_dir' && ./build-mesa.sh ${mesh_flag}"; then
+        if ! gfx1013_build_mesa "$mesa_dir" "$mesh_flag"; then
             fail_with_log "Mesa build failed. Kernel patches are installed, but Mesa/RADV patches were not applied. Async compute may not work correctly." "GFX1013 Fix — build-mesa.sh"
             return 1
         fi
@@ -5105,13 +5137,11 @@ install_combined_fix() {
         echo -e "  ${CYAN}Mesh Shader Mode:${RESET}"
         echo -e "  ${DIM}  1) MastaG (default): DirectMesh v1.4 mesh+task shaders via RADV_DIRECTMESH=1${RESET}"
         echo -e "  ${DIM}  2) Native (lonewolf): Native MESH only on GFX10, no GFX10.3 spoof${RESET}"
+        echo -e "  ${DIM}  3) MastaG on Mesa main (git, unpinned; falls back to 1 if it does not build)${RESET}"
         echo ""
         local mesh_choice
-        read -rp "  Select mesh shader mode [1-MastaG/2-Native] (default 1): " mesh_choice
-        case "$mesh_choice" in
-            2|n|N|native) mesh_flag="--native-mesh"; print_info "Using native mesh shader mode." ;;
-            *) mesh_flag="--mastag-mesh"; print_info "Using MastaG mesh shader mode." ;;
-        esac
+        read -rp "  Select mesh shader mode [1-MastaG/2-Native/3-Mesa main] (default 3): " mesh_choice
+        mesh_flag=$(gfx1013_mesh_flag "$mesh_choice")
     fi
     echo ""
 
@@ -5174,7 +5204,7 @@ install_combined_fix() {
                 fi
 
                 print_info "Building Mesa/RADV (mesh: ${mesh_flag}) (this may take 10-15 minutes)..."
-                if ! runuser -u "$REAL_USER" -- bash -c "cd '$mesa_dir' && ./build-mesa.sh ${mesh_flag}"; then
+                if ! gfx1013_build_mesa "$mesa_dir" "$mesh_flag"; then
                     fail_with_log "Mesa build failed. Kernel patches are installed, but Mesa/RADV patches were not applied. Async compute may not work correctly." "Combined Fix — build-mesa.sh"
                     return 1
                 fi
@@ -5782,6 +5812,21 @@ install_cec_retrain() {
     echo ""
 
     if cec_retrain_installed; then
+        # Already installed: bring the daemon/keymap scripts up to the toolkit's
+        # copy when they differ (fixes reach existing installs), keep the config.
+        local cur_src="$FIXES_REPO_DIR/$CEC_RETRAIN_DIR_NAME" f changed=0
+        for f in bc250-cec-daemon.sh bc250-cec-keymap.sh; do
+            [[ -f "$cur_src/$f" ]] && ! cmp -s "$cur_src/$f" "/usr/lib/bc250-cec/$f" && changed=1
+        done
+        if (( changed )); then
+            local was=0; is_steamos && { was=1; steamos-readonly disable || { print_error "Could not disable read-only mode."; return 1; }; }
+            for f in bc250-cec-daemon.sh bc250-cec-keymap.sh; do
+                install -Dm755 "$cur_src/$f" "/usr/lib/bc250-cec/$f" || print_error "Failed to update $f."
+            done
+            (( was )) && steamos-readonly enable || true
+            systemctl restart bc250-cec.service 2>/dev/null || true
+            print_success "Daemon updated to the toolkit's version and restarted."
+        fi
         print_info "Already installed. Config: /etc/bc250-cec.conf — logs: journalctl -u bc250-cec -f"
         return 0
     fi
@@ -5900,6 +5945,229 @@ run_cec_menu() {
                 print_error "Invalid selection: '$cec_choice'"
                 sleep 1
                 ;;
+        esac
+    done
+}
+
+# --- BC-250 Sleep (superkeka/bc250-sleep, pinned like keyboardspecialist v0.41.0) ---
+# Steam's Sleep -> ACPI S3 (or hibernation), Power Off -> a power-off a USB gamepad
+# can undo. Upstream installs to /etc (keeps its own atomic-update keep file) and
+# rebuilds its two kernel modules after SteamOS updates by itself. Its S3 table goes
+# into /boot/acpi_override.cpio AND our ACPI master ($ACPI_FIX_CPIO_MASTER), so
+# bc250-acpi-heal keeps it; install_acpi_fix re-adds it after rebuilding the master.
+# With this toolkit's software core unlock, any power-off (S3, S4, S5) resets the
+# core mask: after a sleep the board runs 6c/12t until the next reboot.
+SLEEP_RELEASE="v1.2.3"
+SLEEP_COMMIT="809a57c906b0ce617cf142216d88050a3fdfb36c"
+SLEEP_SHA256="aa25fd7d3948fc097156490ab19443c10d69620fbb15e56110c87e57fbcbdcf9"
+SLEEP_DIR="/etc/bc250-sleep"
+SLEEP_DROPIN="/etc/systemd/system/systemd-suspend.service.d/bc250-sleep.conf"
+SLEEP_POWEROFF_DROPIN="/etc/systemd/system/systemd-poweroff.service.d/bc250-sleep.conf"
+SLEEP_BOOT_UNIT="/etc/systemd/system/bc250-sleep-boot.service"
+SLEEP_UPDATE_UNIT="/etc/systemd/system/bc250-sleep-update.service"
+SLEEP_KEEP="/etc/atomic-update.conf.d/bc250-sleep.conf"
+
+sleep_present() {
+    [[ -e "$SLEEP_DROPIN" || -e "$SLEEP_POWEROFF_DROPIN" || -e "$SLEEP_BOOT_UNIT" \
+        || -e "$SLEEP_UPDATE_UNIT" || -e "$SLEEP_KEEP" ]]
+}
+
+sleep_installed() {
+    [[ -x "$SLEEP_DIR/bc250-sleep" && -f "$SLEEP_DROPIN" && -f "$SLEEP_BOOT_UNIT" ]] \
+        && systemctl is-enabled --quiet bc250-sleep-boot.service 2>/dev/null
+}
+
+# Re-add the S3 table to the ACPI master + boot archive (after install_acpi_fix rebuilt them).
+sleep_acpi_readd() {
+    sleep_installed || return 0
+    [[ -x "$SLEEP_DIR/bc250-update" ]] || return 0
+    print_info "BC-250 Sleep installed: putting its S3 table back into the ACPI override..."
+    "$SLEEP_DIR/bc250-update" acpi add || print_warning "Could not re-add the S3 table — run: sudo $SLEEP_DIR/bc250-update"
+}
+
+# sleep_run_upstream install|uninstall: pinned source, checksum-verified, upstream install.sh.
+sleep_run_upstream() {
+    local op="$1" work rc=0
+    work="$(mktemp -d /tmp/bc250-sleep-XXXXXX)"
+    print_info "Downloading BC-250 Sleep ${SLEEP_RELEASE} (${SLEEP_COMMIT:0:12})..."
+    if ! run_with_retry "curl -fL -o \"$work/src.tgz\" \"https://codeload.github.com/superkeka/bc250-sleep/tar.gz/$SLEEP_COMMIT\"" "BC-250 Sleep download"; then
+        rm -rf "$work"; return 1
+    fi
+    if ! echo "$SLEEP_SHA256  $work/src.tgz" | sha256sum -c --quiet -; then
+        print_error "BC-250 Sleep: checksum mismatch — not installing."
+        rm -rf "$work"; return 1
+    fi
+    tar -xzf "$work/src.tgz" --no-same-owner -C "$work" || { rm -rf "$work"; return 1; }
+    if [[ "$op" == install ]]; then
+        # Toolkit fixes on top of the pinned source (external/bc250-steamos/bc250-sleep-patches).
+        local p
+        for p in "$SCRIPT_DIR"/external/bc250-steamos/bc250-sleep-patches/*.patch; do
+            [[ -f "$p" ]] || continue
+            if ! patch -d "$work/bc250-sleep-$SLEEP_COMMIT" -p1 -s --forward < "$p"; then
+                print_error "BC-250 Sleep: toolkit patch $(basename "$p") does not apply — not installing."
+                rm -rf "$work"; return 1
+            fi
+            print_info "Applied $(basename "$p")"
+        done
+        bash "$work/bc250-sleep-$SLEEP_COMMIT/install.sh" || rc=$?
+    else
+        bash "$work/bc250-sleep-$SLEEP_COMMIT/install.sh" --uninstall || rc=$?
+    fi
+    rm -rf "$work"
+    return $rc
+}
+
+# S3 with 8 cores needs nvme.poll_queues=1 (upstream nvme-param.sh, /etc/default/grub.d).
+# If upstream could not write it, put it on GRUB_CMDLINE_LINUX_DEFAULT like the
+# toolkit's other params (removed again by revert_bc250_sleep).
+sleep_ensure_nvme_param() {
+    (( $(nproc --all) >= 16 )) || core_unlock_persist_installed || return 0
+    grep -qs 'nvme\.poll_queues=1' /etc/default/grub.d/*.cfg "$GRUB_DEFAULT" && return 0
+    print_info "Adding kernel parameter nvme.poll_queues=1 (S3 with the core unlock)..."
+    [[ -x "$SLEEP_DIR/nvme-param.sh" ]] && "$SLEEP_DIR/nvme-param.sh" add
+    grep -qs 'nvme\.poll_queues=1' /etc/default/grub.d/*.cfg && return 0
+    print_warning "Upstream could not write it — adding it to $GRUB_DEFAULT."
+    steamos_writable "sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=\"\\([^\"]*\\)\"/GRUB_CMDLINE_LINUX_DEFAULT=\"\\1 nvme.poll_queues=1\"/' \"$GRUB_DEFAULT\" && grub_regen" || {
+        print_error "Could not add nvme.poll_queues=1 — S3 stays off until it is set."
+        return 1
+    }
+    grep -q 'nvme\.poll_queues=1' "$GRUB_DEFAULT"
+}
+
+# A sleep resets the SMU and powers devices down: the CPU overclock (bc250-smu-oc, applied once
+# at boot) is lost, the GPU governor stops steering clocks, fan/CEC state may be gone.
+# bc250-sleep restarts BC250_RESTART_UNITS after every wake-up (only the enabled ones), so list
+# every toolkit service that is safe to re-run. Left out on purpose:
+#   bc250-cec-poweroff-standby (its ExecStop turns the TV off), bc250-recovery-revert,
+#   bc250-sleep-* (its own), kyty-lodhw (a running game uses its socket).
+# bc250-core-unlock re-writes the 8-core mask (6c/12t after S3); nproc --all stays 16, so its
+# auto-reboot does not fire, and the next reboot comes up with 8 cores without the extra one.
+SLEEP_RESTART_UNITS="bc250-core-unlock.service bc250-smu-oc.service cyan-skillfish-governor-smu.service bc250-cu-live-manager.service bc250-cpufreq.service bc250-ksoftirqd-rt.service bc250-cec.service coolercontrold.service toolkit-steamos-fan.service bc250-acpi-heal.service bc250-kyty-tune.service"
+sleep_ensure_restart_units() {
+    local cfg="$SLEEP_DIR/config" cur u add=""
+    [[ -f "$cfg" ]] || return 0
+    cur=$(sed -n 's/^BC250_RESTART_UNITS="\(.*\)"/\1/p' "$cfg" | tail -1)
+    for u in $SLEEP_RESTART_UNITS; do
+        [[ " $cur " == *" $u "* ]] || add+=" $u"
+    done
+    [[ -n "$add" ]] || return 0
+    cur="${cur}${add}"; cur="${cur# }"
+    if grep -q '^BC250_RESTART_UNITS=' "$cfg"; then
+        sed -i "s|^BC250_RESTART_UNITS=.*|BC250_RESTART_UNITS=\"$cur\"|" "$cfg"
+    else
+        echo "BC250_RESTART_UNITS=\"$cur\"" >> "$cfg"
+    fi
+    print_info "Services restarted after every wake-up: $cur"
+}
+
+install_bc250_sleep() {
+    print_step "SLEEP" "BC-250 Sleep (superkeka/bc250-sleep ${SLEEP_RELEASE})"
+    echo -e "  ${DIM}  Steam's Sleep -> ACPI S3 (<1 s down, ~5 s up, ~10 W) or hibernation;${RESET}"
+    echo -e "  ${DIM}  Power Off -> ~5 W and a USB gamepad (blue USB 3.0 port) switches it on.${RESET}"
+    echo -e "  ${DIM}  Needs a P3.00-based BIOS for S3. Builds two kernel modules on the board.${RESET}"
+    echo ""
+    if [[ "$(cat /sys/class/dmi/id/board_name 2>/dev/null)" != "AMD BC-250" ]]; then
+        print_error "This is not an AMD BC-250 board."
+        return 1
+    fi
+    if sleep_installed; then
+        confirm "BC-250 Sleep is installed. Reinstall/update it to ${SLEEP_RELEASE}?" || return 0
+    fi
+    if core_unlock_persist_installed || (( $(nproc --all) >= 16 )); then
+        print_warning "CPU core unlock active: after a sleep (S3 or hibernation) the board runs 6c/12t until"
+        print_warning "the next reboot — the unlock mask resets on every power-off. Kyty games get slower that boot."
+        print_warning "Installing also adds nvme.poll_queues=1 to the kernel command line (needed for S3 with 8 cores)."
+        confirm "Continue?" || return 0
+    fi
+    if ! sleep_run_upstream install; then
+        fail_with_log "BC-250 Sleep installer failed (log: /var/lib/bc250-sleep/update.log)." "BC-250 Sleep — install"
+        return 1
+    fi
+    if ! sleep_installed; then
+        fail_with_log "BC-250 Sleep installation is incomplete." "BC-250 Sleep — verify"
+        return 1
+    fi
+    sleep_ensure_nvme_param || true
+    sleep_ensure_restart_units
+    # Upstream's default is S3. With the software core unlock a hibernation also comes back with
+    # 6 cores (the mask resets on power-off) and upstream saw a hibernation hang in that state.
+    if core_unlock_persist_installed && [[ "$("$SLEEP_DIR/bc250-sleep" mode 2>/dev/null)" == hibernate ]]; then
+        "$SLEEP_DIR/bc250-sleep" mode s3 >/dev/null 2>&1 || true
+    fi
+    print_success "BC-250 Sleep installed. REBOOT once (S3 table, BIOS option, kernel parameter)."
+    echo -e "  ${DIM}  Status: sudo $SLEEP_DIR/bc250-sleep status — log: /var/lib/bc250-sleep/sleep.log${RESET}"
+}
+
+revert_bc250_sleep() {
+    print_step "R-SLEEP" "Revert BC-250 Sleep"
+    if ! sleep_present; then
+        print_info "Not installed."
+        return 0
+    fi
+    [[ "${1:-}" == auto ]] || confirm "Remove BC-250 Sleep (restore the stock sleep and power-off)?" || { print_info "Cancelled."; return 0; }
+    if ! sleep_run_upstream uninstall; then
+        # Offline fallback: what upstream --uninstall removes, without its source.
+        print_warning "Upstream uninstaller unavailable — removing the integration directly."
+        systemctl disable bc250-sleep-boot.service bc250-sleep-update.service 2>/dev/null || true
+        [[ -x "$SLEEP_DIR/bc250-update" ]] && "$SLEEP_DIR/bc250-update" acpi remove || true
+        [[ -x "$SLEEP_DIR/nvme-param.sh" ]] && "$SLEEP_DIR/nvme-param.sh" remove >/dev/null || true
+        rm -f "$SLEEP_BOOT_UNIT" "$SLEEP_UPDATE_UNIT" "$SLEEP_DROPIN" "$SLEEP_POWEROFF_DROPIN" "$SLEEP_KEEP"
+        rmmod bc250_pm 2>/dev/null || true; rmmod gfxcsb 2>/dev/null || true
+        systemctl daemon-reload
+    fi
+    if grep -q 'nvme\.poll_queues=1' "$GRUB_DEFAULT" 2>/dev/null; then
+        steamos_writable "sed -i 's/ nvme\.poll_queues=1//g' \"$GRUB_DEFAULT\" && grub_regen" || true
+    fi
+    if sleep_present; then
+        print_error "BC-250 Sleep removal is incomplete."
+        return 1
+    fi
+    print_success "BC-250 Sleep removed (config $SLEEP_DIR and log /var/lib/bc250-sleep kept). Reboot to finish."
+}
+
+run_sleep_menu() {
+    while true; do
+        print_banner
+        print_section "BC-250 Sleep (superkeka/bc250-sleep ${SLEEP_RELEASE})"
+        echo ""
+        local st="not installed" mode="-" off="-"
+        if sleep_installed; then
+            st="installed"
+            mode="$("$SLEEP_DIR/bc250-sleep" mode 2>/dev/null | tail -1)"
+            off="$("$SLEEP_DIR/bc250-sleep" shutdown 2>/dev/null | tail -1)"
+        elif sleep_present; then
+            st="incomplete"
+        fi
+        echo -e "  Status: ${CYAN}${st}${RESET}   Sleep button: ${CYAN}${mode}${RESET}   Power off: ${CYAN}${off}${RESET}"
+        echo ""
+        print_item "I" "Install / Update"       "Pinned ${SLEEP_RELEASE}, checksum-verified; reboot once after"
+        print_item "S" "Status"                 "What this boot can do (S3, hibernation, wake)"
+        print_item "3" "Sleep button: S3"       "Fast (~5 s wake). With core unlock: 6c/12t until reboot"
+        print_item "H" "Sleep button: Hibernate" "Slow (~1 min). With the software core unlock it also comes back 6c/12t"
+        print_item "W" "Power off: USB wake"    "~5 W, a USB gamepad switches the board on (fresh boot)"
+        print_item "D" "Power off: default"     "The system's own power-off"
+        print_item "U" "Rebuild modules"        "After a kernel/SteamOS update, if the automatic rebuild failed"
+        print_item "R" "Revert"                 "Restore the stock sleep and power-off"
+        print_item "0" "Back" ""
+        echo ""
+        echo -e "  ${BOLD}${CYAN}═════════════════════════════════════════════════════════════════════${RESET}"
+        read -rp "$(echo -e "  ${BOLD}${WHITE}Enter selection:${RESET} ")" sleep_choice
+        case "${sleep_choice^^}" in
+            I) install_bc250_sleep; press_enter ;;
+            R) revert_bc250_sleep; press_enter ;;
+            S|3|H|W|D|U)
+                if ! sleep_installed; then print_error "Install BC-250 Sleep first."; press_enter; continue; fi
+                case "${sleep_choice^^}" in
+                    S) sleep_ensure_restart_units; "$SLEEP_DIR/bc250-sleep" status ;;
+                    3) "$SLEEP_DIR/bc250-sleep" mode s3 ;;
+                    H) "$SLEEP_DIR/bc250-sleep" mode hibernate ;;
+                    W) "$SLEEP_DIR/bc250-sleep" shutdown wake ;;
+                    D) "$SLEEP_DIR/bc250-sleep" shutdown default ;;
+                    U) "$SLEEP_DIR/bc250-update" ;;
+                esac
+                press_enter ;;
+            0) return 0 ;;
+            *) print_error "Invalid selection: '$sleep_choice'"; sleep 1 ;;
         esac
     done
 }
@@ -7046,7 +7314,10 @@ run_status() {
     else
         gfx1013_icon="$DIM"; gfx1013_color="$DIM"; gfx1013_label="not installed"
     fi
+    local gfx1013_src; gfx1013_src=$(cat /opt/bc250-gfx1013/*/BC250_MESA_SOURCE 2>/dev/null | tail -n1)
+    [[ -n "$gfx1013_src" ]] && gfx1013_label="$gfx1013_label (Mesa: ${gfx1013_src})"
     echo -e "  ${CYAN}GFX1013 Compute Fix${RESET} ${gfx1013_icon} ${gfx1013_color}${gfx1013_label}${RESET}"
+    hdr10plus_installed && echo -e "  ${CYAN}HDR10+ Game Mode${RESET} $(hdr10plus_status_label)"
 
     local wifi_icon wifi_color wifi_label
     if aic8800_installed; then
@@ -7193,6 +7464,8 @@ run_revert_all() {
     echo ""
     run_revert_zram_zswap auto
     echo ""
+    revert_bc250_sleep auto
+    echo ""
     run_revert_acpi_fix
     echo ""
     run_revert_ac3_surround
@@ -7210,6 +7483,8 @@ run_revert_all() {
     run_revert_ram_split
     echo ""
     run_revert_gfx1013_fix
+    echo ""
+    revert_hdr10plus_gamescope
     echo ""
     run_revert_aic8800_wifi
     echo ""
@@ -7502,6 +7777,7 @@ install_fsr4_launch_options_plugin() {
 # ==============================================================================
 
 KYTY_REPO="MastaG/KytyPS5-Native"          # 'bc250' branch nightlies (releases/latest)
+KYTY_FORK_REPO="rpf16rj/KytyPS5-Native"    # toolkit owner's fork: 'bc250-toolkit' = MastaG's bc250 + toolkit changes
 KYTY_ASSET="KytyPS5-Native-x86_64.AppImage"
 KYTY_DIR="${REAL_HOME}/Applications/kytyps5-native"
 KYTY_LEGACY_DIR="${REAL_HOME}/Applications/kytyps5-beta"   # dmorazasanchez beta (<= v1.12.0)
@@ -7509,6 +7785,12 @@ KYTY_HELPER_SVC="kyty-lodhw.service"
 KYTY_TTM_PAGES=3670016                     # 14 GiB GTT
 KYTY_AMDGPU_PARAMS="amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0"
 KYTY_CMDLINE_STATE="/var/lib/bc250/kyty-cmdline.prev"
+KYTY_SOFTIRQ_UNIT="/etc/systemd/system/bc250-ksoftirqd-rt.service"
+KYTY_COMPACT_CONF="/etc/sysctl.d/90-bc250-kyty-compact.conf"
+KYTY_TUNE_SRC="$SCRIPT_DIR/external/bc250-steamos/bc250-kyty-tune/bc250-kyty-tune"
+KYTY_TUNE_BIN="/etc/bc250/bc250-kyty-tune"
+KYTY_TUNE_UNIT="/etc/systemd/system/bc250-kyty-tune.service"
+KYTY_TUNE_CONF="/etc/bc250-kyty-tune.conf"
 LICHII_REPO="lethevimlet/lichii-bc250"
 LICHII_DIR="${REAL_HOME}/Applications/lichii-bc250"
 LICHII_INSTALL_URL="https://raw.githubusercontent.com/${LICHII_REPO}/main/tools/bc250/bc250-install.sh"
@@ -7581,10 +7863,31 @@ kyty_legacy_cleanup() {
     systemctl daemon-reload
 }
 
+# Which GitHub repo the AppImage comes from: MastaG's nightlies or the fork. The choice is
+# kept in $KYTY_DIR/SOURCE (an update keeps it; Enter picks the current one).
+kyty_source() { cat "$KYTY_DIR/SOURCE" 2>/dev/null || echo "$KYTY_REPO"; }
+
+kyty_pick_source() {
+    local cur; cur=$(kyty_source)
+    local def=1; [[ "$cur" == "$KYTY_FORK_REPO" ]] && def=2
+    echo -e "  ${CYAN}Source:${RESET}"
+    echo -e "  ${DIM}  1) ${KYTY_REPO} — 'bc250' nightly AppImage${RESET}"
+    echo -e "  ${DIM}  2) ${KYTY_FORK_REPO} — fork's 'bc250-toolkit' AppImage (MastaG's bc250 + toolkit fixes)${RESET}"
+    local c; read -rp "  Select source [1/2] (default ${def}): " c
+    case "${c:-$def}" in
+        2) KYTY_SRC_REPO="$KYTY_FORK_REPO" ;;
+        *) KYTY_SRC_REPO="$KYTY_REPO" ;;
+    esac
+    print_info "Using ${KYTY_SRC_REPO}."
+}
+
 install_kyty() {
-    print_step "KYTY" "Install KytyPS5-Native (MastaG bc250 nightly — PS5 emulator)"
-    echo -e "  ${DIM}  MastaG/KytyPS5-Native 'bc250' branch: asset streaming, Steam shortcuts, DualSense${RESET}"
+    print_step "KYTY" "Install KytyPS5-Native (BC-250 AppImage — PS5 emulator)"
+    echo -e "  ${DIM}  KytyPS5-Native for the BC-250: asset streaming, Steam shortcuts, DualSense${RESET}"
     echo -e "  ${DIM}  You provide your own decrypted game dumps; no game data/firmware is included${RESET}"
+    echo ""
+    local KYTY_SRC_REPO
+    kyty_pick_source
     echo ""
 
     if modinfo amdgpu 2>/dev/null | grep -q bc250_gfx_queues; then
@@ -7601,7 +7904,7 @@ install_kyty() {
     kyty_legacy_cleanup
 
     local meta tag app_url sha_url img
-    if meta=$(curl -fsSL "https://api.github.com/repos/${KYTY_REPO}/releases/latest" 2>/dev/null); then
+    if meta=$(curl -fsSL "https://api.github.com/repos/${KYTY_SRC_REPO}/releases/latest" 2>/dev/null); then
         read -r tag app_url sha_url < <(python3 -c '
 import json,sys
 r=json.load(sys.stdin); a={x["name"]:x["browser_download_url"] for x in r["assets"]}
@@ -7609,11 +7912,11 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
     else
         # API refused (403 = 60 req/h anonymous rate limit): the web redirect
         # of /releases/latest names the tag without using the API.
-        tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${KYTY_REPO}/releases/latest" 2>/dev/null)
+        tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${KYTY_SRC_REPO}/releases/latest" 2>/dev/null)
         tag=${tag##*/tag/}
         [[ -n "$tag" && "$tag" != http* ]] || {
-            fail_with_log "Could not query the KytyPS5-Native releases (GitHub unreachable or rate-limited — try again in an hour)." "KytyPS5"; return 1; }
-        app_url="https://github.com/${KYTY_REPO}/releases/download/${tag}/${KYTY_ASSET}"
+            fail_with_log "Could not query the KytyPS5-Native releases of ${KYTY_SRC_REPO} (no release published yet, GitHub unreachable or rate-limited — try again in an hour)." "KytyPS5"; return 1; }
+        app_url="https://github.com/${KYTY_SRC_REPO}/releases/download/${tag}/${KYTY_ASSET}"
         sha_url="${app_url}.sha256"
         print_info "GitHub API rate-limited — using the release page (${tag})."
     fi
@@ -7624,7 +7927,7 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
         fail_with_log "Could not create ${KYTY_DIR}." "KytyPS5"; return 1; }
     # /home is shared by both A/B slots: after a slot switch the AppImage is
     # already current and only the per-slot parts (GRUB params, helper) are missing.
-    if [[ -x "$img" && "$(cat "$KYTY_DIR/RELEASE" 2>/dev/null)" == "$tag" ]]; then
+    if [[ -x "$img" && "$(cat "$KYTY_DIR/RELEASE" 2>/dev/null)" == "$tag" && "$(kyty_source)" == "$KYTY_SRC_REPO" ]]; then
         print_success "AppImage ${tag} already installed — skipping download."
     else
         print_info "Downloading ${tag} (~320 MB)..."
@@ -7640,6 +7943,7 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
         fi
         mv -f "$img.part" "$img"; chmod +x "$img"; chown "$REAL_USER:$REAL_USER" "$img"
         echo "$tag" > "$KYTY_DIR/RELEASE"; chown "$REAL_USER:$REAL_USER" "$KYTY_DIR/RELEASE"
+        echo "$KYTY_SRC_REPO" > "$KYTY_DIR/SOURCE"; chown "$REAL_USER:$REAL_USER" "$KYTY_DIR/SOURCE"
     fi
 
     echo ""
@@ -7659,6 +7963,19 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
     runuser -u "$REAL_USER" -- mkdir -p "$REAL_HOME/Games/PS5"
     kyty_user_copy "$img"
     kyty_game_env_defaults "$img"
+    if confirm "Run ksoftirqd above the game's real-time threads (fewer live VM flush timeouts / exit 65/70)?"; then
+        kyty_softirq_apply && print_success "ksoftirqd: $(kyty_softirq_state) (bc250-ksoftirqd-rt.service)." || \
+            print_error "bc250-ksoftirqd-rt.service failed — check: journalctl -u bc250-ksoftirqd-rt"
+    fi
+    if confirm "Keep memory compaction off the game's locked pages (no GPU stall when a migration evicts its queues)?"; then
+        kyty_compact_apply && print_success "vm.compact_unevictable_allowed = $(kyty_compact_state) (${KYTY_COMPACT_CONF##*/})." || \
+            print_error "Could not set vm.compact_unevictable_allowed — check ${KYTY_COMPACT_CONF}"
+    fi
+    if [[ "$KYTY_SRC_REPO" == "$KYTY_FORK_REPO" ]]; then
+        print_info "Fork build: installing bc250-kyty-tune (memory/CPU/IRQ settings only while kyty_emulator runs)..."
+        kyty_tune_apply && print_success "bc250-kyty-tune.service: $(kyty_tune_state) (settings: ${KYTY_TUNE_CONF})." || \
+            print_error "bc250-kyty-tune failed — check: journalctl -u bc250-kyty-tune"
+    fi
 
     print_success "KytyPS5-Native ${tag} installed. REBOOT (kernel params + render group)."
     print_info "Put each game in its own folder under ~/Games/PS5, then use 'Sync PS5 games to Steam'."
@@ -7687,6 +8004,94 @@ kyty_sync_shortcuts() {
     kyty_game_env_defaults "$img" "$dir"
 }
 
+# MastaG bc250-fixes 1-5: Kyty runs game threads at real-time priority and
+# ksoftirqd (normal priority) waits behind them, so GPU page-table updates finish
+# late (live VM flush timeouts, exit 65/70). FIFO 99 puts softirqs above them.
+kyty_softirq_installed() {
+    [[ -f "$KYTY_SOFTIRQ_UNIT" ]] && systemctl is-enabled --quiet "${KYTY_SOFTIRQ_UNIT##*/}" 2>/dev/null
+}
+
+kyty_softirq_apply() {
+    cat > "$KYTY_SOFTIRQ_UNIT" <<'EOF'
+[Unit]
+Description=ksoftirqd above real-time game threads (FIFO 99), so GPU fences signal in time
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for p in $(pgrep -x "ksoftirqd/[0-9]+"); do chrt -f -p 99 "$p"; done'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "${KYTY_SOFTIRQ_UNIT##*/}" >/dev/null 2>&1 && systemctl restart "${KYTY_SOFTIRQ_UNIT##*/}"
+}
+
+kyty_softirq_revert() {
+    [[ -f "$KYTY_SOFTIRQ_UNIT" ]] || return 0
+    systemctl disable --now "${KYTY_SOFTIRQ_UNIT##*/}" 2>/dev/null || true
+    rm -f "$KYTY_SOFTIRQ_UNIT"
+    systemctl daemon-reload
+}
+
+# MastaG bc250-fixes (88c3f93): Kyty locks the guest ranges the GPU reads through
+# userptr buffers. Compaction migrates locked pages too unless
+# vm.compact_unevictable_allowed is 0, and a migration evicts the title's KFD queues
+# while a gfx job waits on them (a GPU stall with no fault). 0 = locked pages stay put.
+kyty_compact_installed() { [[ -f "$KYTY_COMPACT_CONF" ]]; }
+
+kyty_compact_apply() {
+    cat > "$KYTY_COMPACT_CONF" <<'EOF'
+# Written by the BC-250 toolkit (KytyPS5-Native): compaction leaves mlocked pages
+# alone, so the game's GPU-mapped memory is never migrated under its KFD queues.
+vm.compact_unevictable_allowed = 0
+EOF
+    sysctl -q -p "$KYTY_COMPACT_CONF"
+}
+
+kyty_compact_revert() {
+    [[ -f "$KYTY_COMPACT_CONF" ]] || return 0
+    rm -f "$KYTY_COMPACT_CONF"
+    sysctl -q -w vm.compact_unevictable_allowed=1 || true
+}
+
+kyty_compact_state() { cat /proc/sys/vm/compact_unevictable_allowed 2>/dev/null || echo "?"; }
+
+# bc250-kyty-tune (spec kyty-perf-tune), installed with the fork's AppImage: while
+# kyty_emulator runs it sets swappiness 10, THP for Kyty's memfd guest memory, faster
+# khugepaged, governor performance, the amdgpu IRQ on CPUs 13-15 and proactive
+# compaction, and restores every value when the game exits. Levers: $KYTY_TUNE_CONF
+# (kept on reinstall, so local edits survive updates).
+kyty_tune_installed() {
+    [[ -f "$KYTY_TUNE_UNIT" ]] && systemctl is-enabled --quiet "${KYTY_TUNE_UNIT##*/}" 2>/dev/null
+}
+
+kyty_tune_apply() {
+    [[ -f "$KYTY_TUNE_SRC" ]] || { print_error "Missing ${KYTY_TUNE_SRC}"; return 1; }
+    bash "$KYTY_TUNE_SRC" install >/dev/null || return 1
+    # install only starts a stopped service: restart so an update runs the new script
+    systemctl restart "${KYTY_TUNE_UNIT##*/}"
+}
+
+kyty_tune_revert() {
+    [[ -f "$KYTY_TUNE_UNIT" || -f "$KYTY_TUNE_BIN" || -f "$KYTY_TUNE_CONF" ]] || return 0
+    systemctl disable --now "${KYTY_TUNE_UNIT##*/}" 2>/dev/null || true   # ExecStopPost restores the values
+    rm -f "$KYTY_TUNE_UNIT" "$KYTY_TUNE_BIN" "$KYTY_TUNE_CONF"
+    rmdir /etc/bc250 2>/dev/null || true
+    systemctl daemon-reload
+}
+
+kyty_tune_state() {
+    kyty_tune_installed || { echo "not installed"; return 0; }
+    systemctl is-active --quiet "${KYTY_TUNE_UNIT##*/}" && echo "on (applied while a game runs)" || echo "installed, not running"
+}
+
+kyty_softirq_state() {
+    local c; c=$(ps -o cls=,rtprio= -C ksoftirqd/0 2>/dev/null | awk '{print $1, $2; exit}')
+    [[ "$c" == "FF 99" ]] && echo "FIFO 99" || echo "normal (${c:-?})"
+}
+
 # The Proton upstream's HLX (Helix FSR4/DLSS) helper should use. Upstream only
 # looks at the CachyOS package path (/usr/share/steam/...) or Steam's
 # "Proton 11.0"; the toolkit installs proton-cachyos-native-bc250 per user.
@@ -7710,8 +8115,10 @@ kyty_user_copy() {
 
 # Per-game env file (~/.config/KytyPS5-Native/env/<title id>). Steam launch
 # options can't carry env vars: kytyps5-run.sh re-execs through systemd-run,
-# which passes only HOME and DISPLAY, then reads this file. Only keys that are
-# missing are appended — a user edit (e.g. RADV_DIRECTMESH=0) is kept.
+# which passes only HOME and DISPLAY, then reads this file. Only the SteamOS
+# adaptation is written: KYTY_HLX_PROTON, since Kyty looks for Proton only in
+# /usr/share/steam (read-only on SteamOS). Everything else stays MastaG's
+# default. A key already in the file is kept (user edits win).
 kyty_game_env_defaults() {
     local img=$1 gamesdir=${2:-$REAL_HOME/Games/PS5} proton game param title f added=0
     proton=$(kyty_hlx_proton)
@@ -7729,7 +8136,7 @@ kyty_game_env_defaults() {
         title=$(grep -o '"titleId" *: *"[^"]*"' <<<"$param" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
         title=${title:-$(basename "$game" .zar)}
         f="$envdir/$title"
-        local -a want=("RADV_DIRECTMESH=1")
+        local -a want=()
         [[ -n "$proton" ]] && want+=("KYTY_HLX_PROTON=$proton")
         local kv
         for kv in "${want[@]}"; do
@@ -7744,7 +8151,7 @@ kyty_game_env_defaults() {
     shopt -u nullglob
     chown "$REAL_USER:$REAL_USER" "$envdir"
     if (( added )); then
-        print_success "Per-game settings written to ~/.config/KytyPS5-Native/env (DirectMesh, Helix Proton)."
+        print_success "Per-game settings written to ~/.config/KytyPS5-Native/env (Helix Proton)."
     fi
     [[ -n "$proton" ]] || print_info "proton-cachyos-native-bc250 not installed — Helix (HLX FSR4/DLSS) needs it (Proton menu)."
 }
@@ -7772,15 +8179,18 @@ run_kyty_status() {
     print_step "KYTY" "KytyPS5-Native status"
     local img; img=$(kyty_appimage)
     [[ -n "$img" ]] || { print_info "No AppImage in ${KYTY_DIR}."; return 0; }
-    echo "  Release: $(cat "$KYTY_DIR/RELEASE" 2>/dev/null || echo unknown)"
+    echo "  Release: $(cat "$KYTY_DIR/RELEASE" 2>/dev/null || echo unknown) ($(kyty_source))"
     echo "  Cmdline: $(grep -oE 'ttm\.pages_limit=[0-9]+|amdgpu\.(sched_policy|vm_update_mode|cwsr_enable)=-?[0-9]+' /proc/cmdline | tr '\n' ' ')"
+    echo "  ksoftirqd: $(kyty_softirq_state)$(kyty_softirq_installed && echo " (bc250-ksoftirqd-rt.service)")"
+    echo "  Compaction of locked pages: $(kyty_compact_state)$(kyty_compact_installed && echo " (${KYTY_COMPACT_CONF##*/})")"
+    echo "  Kyty tune: $(kyty_tune_state)"
     echo ""
     runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$REAL_USER")/bus" "$img" --doctor || true
 }
 
 revert_kyty() {
     print_step "KYTY" "Revert KytyPS5-Native"
-    confirm "Removes the GPU helper, the zswap tweak, the kernel parameters and the AppImage (saves are kept). Proceed?" || return 0
+    confirm "Removes the GPU helper, the zswap tweak, the ksoftirqd service, the compaction sysctl, bc250-kyty-tune, the kernel parameters and the AppImage (saves are kept). Proceed?" || return 0
     local img; img=$(kyty_appimage)
     if [[ -n "$img" ]]; then
         kyty_root "$img" --remove-helper || print_error "Upstream --remove-helper reported errors."
@@ -7791,6 +8201,9 @@ revert_kyty() {
         systemctl daemon-reload
     fi
     kyty_cmdline_revert || print_error "Could not restore GRUB — check ${GRUB_DEFAULT}.bak-kyty"
+    kyty_softirq_revert
+    kyty_compact_revert
+    kyty_tune_revert
     kyty_legacy_cleanup
     rm -f "$REAL_HOME/.local/share/applications/kytyps5-native-appimage.desktop" \
           "$REAL_HOME/.local/share/icons/hicolor/scalable/apps/kytyps5-native-appimage.svg"
@@ -8033,7 +8446,7 @@ run_emulators_menu() {
         print_section "Emulators"
         echo -e "  ${DIM}BC-250-tuned emulators + the generic EmuDeck suite. Games/firmware are never included.${RESET}"
         echo ""
-        print_item "1" "KytyPS5-Native"             "PS5 emulator (MastaG bc250 nightly) — status: $(kyty_installed && echo installed || echo "not installed")"
+        print_item "1" "KytyPS5-Native"             "PS5 emulator (MastaG nightly or ${KYTY_FORK_REPO%%/*} fork) — status: $(kyty_installed && echo "installed, $(kyty_source)" || echo "not installed")"
         print_item "2" "Sync PS5 games to Steam"     "~/Games/PS5 or a folder you choose → Steam shortcuts with artwork"
         print_item "3" "KytyPS5 Status"              "Release, kernel params, upstream --doctor"
         print_item "4" "Revert KytyPS5"              "Remove helper + kernel params + AppImage (keeps saves)"
@@ -8066,6 +8479,228 @@ run_emulators_menu() {
     done
 }
 
+# ==============================================================================
+# HDR10+ FOR GAME MODE (experimental)
+# ==============================================================================
+# Kernel patch 0020 (Combined Fix) carries a per-frame HDR10+ VSIF from the
+# connector property BC250_HDR10PLUS_VSIF; this builds SteamOS's own gamescope
+# version + van-i0's patch that measures each frame and fills that property.
+# /usr/local is on the A/B rootfs here, so everything lives in /var/lib/bc250
+# (survives updates) and is reached through a PATH entry in the user's
+# environment.d. The `gamescope` wrapper picks the patched binary only while
+# its BUILT_FOR matches the installed gamescope package and the kernel has the
+# property; otherwise it runs /usr/bin/gamescope. Revert = delete two paths.
+HDR10P_DIR="/var/lib/bc250/hdr10plus"
+HDR10P_SRC_DIR="$SCRIPT_DIR/external/bc250-steamos/bc250-hdr10plus"
+HDR10P_KPARAM="/sys/module/amdgpu/parameters/bc250_hdr10plus_vsif"
+hdr10plus_env_file() { echo "$REAL_HOME/.config/environment.d/90-bc250-hdr10plus.conf"; }
+
+hdr10plus_installed() { [[ -x "$HDR10P_DIR/gamescope" && -f "$(hdr10plus_env_file)" ]]; }
+
+hdr10plus_status_label() {
+    hdr10plus_installed || { echo "not installed"; return; }
+    local want have
+    want=$(cat "$HDR10P_DIR/BUILT_FOR" 2>/dev/null)
+    have=$(pacman -Q gamescope 2>/dev/null | awk '{print $2}')
+    if [[ ! -e "$HDR10P_KPARAM" ]]; then
+        echo "inactive — kernel lacks the HDR10+ patch (install the Combined Fix)"
+    elif [[ "$want" != "$have" ]]; then
+        echo "inactive — built for gamescope ${want:-?}, system has ${have:-?} (reinstall to rebuild)"
+    else
+        echo "active (gamescope $have + HDR10+)"
+    fi
+}
+
+install_hdr10plus_gamescope() {
+    print_step "HDR10+" "HDR10+ for Game Mode (experimental)"
+    if [[ ! -e "$HDR10P_KPARAM" ]]; then
+        print_error "The running kernel has no HDR10+ support (amdgpu bc250_hdr10plus_vsif missing)."
+        print_info "Install/update the Combined Fix (Install / Revert Manual → 10) and reboot first."
+        return 1
+    fi
+    pacman -Q gamescope >/dev/null 2>&1 || { print_error "gamescope package not found."; return 1; }
+    command -v podman >/dev/null 2>&1 || { print_error "podman not found (ships with SteamOS 3.9)."; return 1; }
+    print_info "Builds SteamOS's gamescope $(pacman -Q gamescope | awk '{print $2}') + the HDR10+ patch in a podman"
+    print_info "container using SteamOS's own repos (first run downloads ~1 GB, ~10 min)."
+
+    local uid; uid=$(id -u "$REAL_USER")
+    local out="$REAL_HOME/.cache/bc250-hdr10plus/out"
+    if ! runuser -u "$REAL_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" HOME="$REAL_HOME" \
+            bash -c "cd '$HDR10P_SRC_DIR' && ./build-gamescope.sh --out '$out'"; then
+        print_error "Build failed — nothing was installed."
+        return 1
+    fi
+
+    install -d -m 0755 "$HDR10P_DIR" "$HDR10P_DIR/bin"
+    install -m 0755 "$out/gamescope" "$HDR10P_DIR/gamescope"
+    install -m 0644 "$out/BUILT_FOR" "$HDR10P_DIR/BUILT_FOR"
+    # Same capability Valve's binary has (realtime/nice for the compositor).
+    setcap cap_sys_nice=eip "$HDR10P_DIR/gamescope" || print_warning "setcap failed — gamescope runs without cap_sys_nice."
+    cat > "$HDR10P_DIR/bin/gamescope" <<EOF
+#!/bin/bash
+# BC-250 toolkit: HDR10+ gamescope selector. Runs the patched build only while
+# it matches the installed gamescope package and the kernel has HDR10+ support.
+d=$HDR10P_DIR
+want=\$(cat "\$d/BUILT_FOR" 2>/dev/null)
+have=\$(pacman -Q gamescope 2>/dev/null); have=\${have#* }
+if [[ -n \$want && \$want == "\$have" && -x \$d/gamescope && -e $HDR10P_KPARAM ]]; then
+    export GAMESCOPE_HDR10PLUS_DYNAMIC=\${GAMESCOPE_HDR10PLUS_DYNAMIC:-1}
+    exec "\$d/gamescope" "\$@"
+fi
+echo "bc250-hdr10plus: using /usr/bin/gamescope (patched build is for '\${want:-?}', system has '\${have:-?}')" >&2
+exec /usr/bin/gamescope "\$@"
+EOF
+    chmod 0755 "$HDR10P_DIR/bin/gamescope"
+
+    local envf; envf=$(hdr10plus_env_file)
+    runuser -u "$REAL_USER" -- mkdir -p "$(dirname "$envf")"
+    printf '# BC-250 toolkit: HDR10+ gamescope (remove this file to go back to stock)\nPATH=%s:$PATH\n' \
+        "$HDR10P_DIR/bin" > "$envf"
+    chown "$REAL_USER:" "$envf"
+
+    print_success "Installed: $(hdr10plus_status_label)"
+    print_info "Takes effect the next time Game Mode starts (switch to Desktop and back, or reboot)."
+    print_info "Turn HDR on in Steam; an HDR10+ TV should show HDR10+ instead of HDR."
+    print_info "If Game Mode ever fails to start: from Desktop/SSH delete $envf"
+}
+
+revert_hdr10plus_gamescope() {
+    local envf; envf=$(hdr10plus_env_file)
+    [[ -e "$envf" || -d "$HDR10P_DIR" ]] || { print_info "HDR10+ gamescope not installed."; return 0; }
+    rm -f "$envf"
+    rm -rf "$HDR10P_DIR"
+    print_success "HDR10+ gamescope removed — Valve's gamescope runs from the next Game Mode start."
+}
+
+run_hdr10plus_menu() {
+    while true; do
+        print_banner
+        print_section "HDR10+ for Game Mode (experimental)"
+        echo -e "  Status: $(hdr10plus_status_label)"
+        echo -e "  ${DIM}Per-frame HDR10+ metadata from gamescope (van-i0 patch) over the Combined Fix kernel.${RESET}"
+        echo -e "  ${DIM}Needs an HDR10+ TV and HDR enabled in Steam. Falls back to stock gamescope on its own${RESET}"
+        echo -e "  ${DIM}after a SteamOS update until rebuilt.${RESET}"
+        echo ""
+        print_item "1" "Install / Rebuild" "Build SteamOS's gamescope version + HDR10+ patch and enable it"
+        print_item "2" "Revert"            "Back to Valve's gamescope"
+        print_item "0" "Back" ""
+        echo ""
+        read -rp "$(echo -e "  ${BOLD}${WHITE}Enter selection:${RESET} ")" h_choice
+        case "$h_choice" in
+            1) install_hdr10plus_gamescope; press_enter ;;
+            2) revert_hdr10plus_gamescope;  press_enter ;;
+            0) return 0 ;;
+            *) print_error "Invalid selection: '$h_choice'"; sleep 1 ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# LED BAR → WLED (rpf16rj/steamos-led-wled)
+# ==============================================================================
+# Mirrors Steam's LED bar to a WLED controller (UDP realtime): boot/sleep/wake
+# animations, the PS5-style orange rest glow while asleep, blue→white while a
+# KytyPS5-Native game runs. Upstream's interactive install.sh builds the
+# leds-valve-shim module, installs the server to /opt and writes
+# /etc/steamos-led-wled.conf. Updating only swaps the server files and keeps
+# that config (install.sh would regenerate it from its prompts).
+LED_WLED_REPO="rpf16rj/steamos-led-wled"
+LED_WLED_DIR="/opt/steamos-led-wled"
+LED_WLED_CONF="/etc/steamos-led-wled.conf"
+LED_WLED_SVC="steamos-led-wled.service"
+
+led_wled_installed() { [[ -f "$LED_WLED_DIR/led_server.py" && -f /etc/systemd/system/$LED_WLED_SVC ]]; }
+
+led_wled_status_label() {
+    led_wled_installed || { echo "not installed"; return; }
+    local v; v=$(cat "$LED_WLED_DIR/VERSION" 2>/dev/null)
+    echo "${v:+v$v, }service $(systemctl is-active "$LED_WLED_SVC" 2>/dev/null)"
+}
+
+# Downloads the newest tagged version (master if there is no tag) into $1;
+# prints the version it got.
+led_wled_fetch() {
+    local work="$1" tag url
+    tag=$(curl -fsSL "https://api.github.com/repos/${LED_WLED_REPO}/tags?per_page=1" 2>/dev/null \
+          | python3 -c 'import json,sys; t=json.load(sys.stdin); print(t[0]["name"] if t else "")' 2>/dev/null)
+    if [[ -n "$tag" ]]; then
+        url="https://github.com/${LED_WLED_REPO}/archive/refs/tags/${tag}.tar.gz"
+    else
+        url="https://github.com/${LED_WLED_REPO}/archive/refs/heads/master.tar.gz"
+    fi
+    run_with_retry "curl -fsSL -o \"$work/led.tar.gz\" \"$url\"" "LED bridge download" >/dev/null || return 1
+    tar -xzf "$work/led.tar.gz" -C "$work" --strip-components=1 || return 1
+    [[ -f "$work/install.sh" && -f "$work/server/led_server.py" ]] || return 1
+    tr -d '[:space:]' < "$work/VERSION" 2>/dev/null || echo "${tag:-master}"
+}
+
+install_led_wled() {
+    print_step "LED" "LED bar → WLED bridge (${LED_WLED_REPO})"
+    echo -e "  ${DIM}  Needs a WLED controller (ESP8266/ESP32) on the network; the installer finds it or asks for its IP.${RESET}"
+    local work ver
+    work=$(mktemp -d /tmp/bc250-led-XXXXXX)
+    if ! ver=$(led_wled_fetch "$work"); then
+        rm -rf "$work"; fail_with_log "Could not download ${LED_WLED_REPO}." "LED bridge — download"; return 1
+    fi
+
+    if led_wled_installed && ! confirm "Already installed ($(led_wled_status_label)). Run the full installer again (asks the WLED settings again and rewrites ${LED_WLED_CONF})? No = update the server only, keep the config"; then
+        print_info "Updating the LED server to v${ver} (config kept)..."
+        install -m755 "$work/server/led_server.py" "$LED_WLED_DIR/led_server.py" &&
+            install -m755 "$work/server/steam_effects.py" "$LED_WLED_DIR/steam_effects.py" || {
+            rm -rf "$work"; print_error "Failed to update the server files."; return 1; }
+    else
+        print_info "Running the upstream installer v${ver} (interactive)..."
+        if ! (cd "$work" && bash ./install.sh); then
+            rm -rf "$work"; fail_with_log "The LED installer failed." "LED bridge — install.sh"; return 1
+        fi
+    fi
+    echo "$ver" > "$LED_WLED_DIR/VERSION"
+    systemctl restart "$LED_WLED_SVC" 2>/dev/null || true
+    rm -rf "$work"
+    print_success "LED bridge: $(led_wled_status_label)"
+    print_info "Config: ${LED_WLED_CONF} — log: journalctl -u ${LED_WLED_SVC} -f"
+    print_info "Overlays can be toggled in Game Mode with the Toolkit SteamOS Control Decky plugin (Extras → Z)."
+}
+
+revert_led_wled() {
+    print_step "R-LED" "Remove the LED bar → WLED bridge"
+    led_wled_installed || [[ -e "$LED_WLED_DIR" ]] || { print_info "LED bridge not installed."; return 0; }
+    confirm "Removes the service, the kernel module and ${LED_WLED_DIR} (and its config). Proceed?" || return 0
+    local work ver
+    work=$(mktemp -d /tmp/bc250-led-XXXXXX)
+    if ver=$(led_wled_fetch "$work") && [[ -f "$work/uninstall.sh" ]]; then
+        (cd "$work" && bash ./uninstall.sh) || print_warning "uninstall.sh reported an error."
+    else
+        print_warning "Could not download the uninstaller; removing the service and files directly."
+        systemctl disable --now "$LED_WLED_SVC" 2>/dev/null || true
+        rm -f "/etc/systemd/system/$LED_WLED_SVC"; systemctl daemon-reload
+    fi
+    rm -rf "$work" "$LED_WLED_DIR"
+    print_success "LED bridge removed."
+}
+
+run_led_wled_menu() {
+    while true; do
+        print_banner
+        print_section "LED Bar → WLED"
+        echo -e "  Status: $(led_wled_status_label)"
+        echo -e "  ${DIM}Steam's LED bar on a WLED strip: boot/sleep/wake animations, orange rest glow while asleep,${RESET}"
+        echo -e "  ${DIM}blue→white while a PS5 game runs. Needs a WLED controller on the network.${RESET}"
+        echo ""
+        print_item "1" "Install / Update" "Install, or update the server keeping your WLED settings"
+        print_item "2" "Remove"           "Service, kernel module and files"
+        print_item "0" "Back" ""
+        echo ""
+        read -rp "$(echo -e "  ${BOLD}${WHITE}Enter selection:${RESET} ")" l_choice
+        case "$l_choice" in
+            1) install_led_wled; press_enter ;;
+            2) revert_led_wled;  press_enter ;;
+            0) return 0 ;;
+            *) print_error "Invalid selection: '$l_choice'"; sleep 1 ;;
+        esac
+    done
+}
+
 run_extras_menu() {
     while true; do
         print_banner
@@ -8074,7 +8709,10 @@ run_extras_menu() {
         print_item "A" "AIC8800 WiFi/BT Driver"      "Current D80 and legacy DC/DW MCU1 profiles"
         print_item "E" "BE200 Wi-Fi 7 Firmware"      "Install/revert Intel BE200 PCIe firmware (-100/-101 ucode)"
         print_item "F" "Sensors & Fan Control"        "NCT6686D sensors / NCT6687 PWM fan control"
+        print_item "S" "BC-250 Sleep"                 "Real S3 sleep / hibernation + power-off with gamepad wake (superkeka)"
         print_item "H" "HDMI-CEC"                      "TV/receiver control + link-retrain daemon (fixes no-signal after AVR/TV switch)"
+        print_item "L" "LED Bar → WLED"               "Steam's LED bar on a WLED strip (rest glow, PS5 game colors) — status: $(led_wled_status_label)"
+        print_item "P" "HDR10+ for Game Mode"         "Experimental: per-frame HDR10+ via patched gamescope — status: $(hdr10plus_status_label)"
         print_item "K" "CoolerControl"                "Install/revert CoolerControl fan-curve daemon + GUI"
         print_item "D" "DS5 Bridge PS Button Fix"    "Install/revert patched hid-playstation.ko — DualSense PS button chord combos"
         print_item "X" "Xbox Wireless Adapter"        "Install/revert xone driver for Xbox One/Series controllers"
@@ -8092,7 +8730,10 @@ run_extras_menu() {
             A) run_aic8800_menu ;;
             E) run_be200_menu ;;
             F) run_sensors_menu ;;
+            S) run_sleep_menu ;;
             H) run_cec_menu ;;
+            L) run_led_wled_menu ;;
+            P) run_hdr10plus_menu ;;
             K) run_coolercontrol_menu ;;
             D) run_ds5_bridge_menu ;;
             X) run_xbox_adapter_menu ;;
@@ -8215,6 +8856,7 @@ grub_strip_toolkit_params() {
     sed -i 's/ amdgpu\.cs_legacy_8core_metrics=[0-9]*//g; s/amdgpu\.cs_legacy_8core_metrics=[0-9]* //g; s/amdgpu\.cs_legacy_8core_metrics=[0-9]*//g' "$g"
     sed -i 's/ drm\.edid_firmware=[^ "	]*//g; s/drm\.edid_firmware=[^ "	]* //g; s/drm\.edid_firmware=[^ "	]*//g' "$g"
     sed -i 's/ bc250\.gfx1013_v33=1//g; s/bc250\.gfx1013_v33=1 //g; s/bc250\.gfx1013_v33=1//g' "$g"
+    sed -i 's/ nvme\.poll_queues=1//g; s/nvme\.poll_queues=1 //g; s/nvme\.poll_queues=1//g' "$g"
     sed -i 's/ bc250\.revert_all=1//g; s/bc250\.revert_all=1 //g; s/bc250\.revert_all=1//g' "$g"
 }
 
@@ -8223,6 +8865,13 @@ emergency_revert() {
     grub_strip_toolkit_params
     rm -f "$RECOVERY_GRUB_SCRIPT"
     rm -f /boot/acpi_override.cpio
+    # BC-250 Sleep: its own grub.d files (nvme.poll_queues=1, ACPI archive) and drop-ins.
+    [[ -x /etc/bc250-sleep/nvme-param.sh ]] && { /etc/bc250-sleep/nvme-param.sh remove >/dev/null 2>&1 || true; }
+    systemctl disable bc250-sleep-boot.service bc250-sleep-update.service 2>/dev/null || true
+    rm -f /etc/systemd/system/bc250-sleep-boot.service /etc/systemd/system/bc250-sleep-update.service \
+          /etc/systemd/system/systemd-suspend.service.d/bc250-sleep.conf \
+          /etc/systemd/system/systemd-poweroff.service.d/bc250-sleep.conf \
+          /etc/atomic-update.conf.d/bc250-sleep.conf /etc/default/grub.d/bc250-sleep-acpi.cfg
     rm -f /usr/lib/modules/*/updates/amdgpu.ko* 2>/dev/null
     rm -rf /boot/bc250-backup
     rm -rf /opt/bc250-gfx1013

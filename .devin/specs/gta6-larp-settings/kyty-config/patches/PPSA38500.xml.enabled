@@ -1,0 +1,42 @@
+# patches of PPSA38500.xml that are on, one Name per line
+40 FPS
+1080p
+No depth of field
+No lens flare
+Skip intro logos
+Close game fix
+Weather fix
+BC-250: Base (live)
+BC-250: Volumetricos baixo
+BC-250: Sombra do sol baixo
+BC-250: Sombras locais baixo
+BC-250: Sombras suaves baixo
+BC-250: Sombras extras off
+BC-250: Reflexos baixo
+BC-250: Agua baixo
+BC-250: Iluminacao baixo
+BC-250: Particulas baixo
+BC-250: Pele SSS baixo
+BC-250: Arvores baixo
+BC-250: Tesselacao off
+BC-250: Decais baixo
+BC-250: Cabelo e pelo baixo
+BC-250: Motion blur off
+BC-250: Texturas baixo
+BC-250: Ray tracing off
+BC-250: Distancia LOD 0.5
+BC-250: Distancia grama 0.25
+BC-250: Corte objetos pequenos 4
+BC-250: Veiculos HD 0
+BC-250: Distancia texturas 0.5
+BC-250: Streaming texturas baixo
+BC-250: Upgrades textura 2 por frame
+BC-250: Limite texturas modelos baixo
+BC-250: Texturas decoracao 1/2
+BC-250: Texturas decoracao 1/4
+BC-250: Memoria cabelo baixo
+BC-250: Reflexo agua 256x128
+BC-250: AO amostras 1
+BC-250: Transmissao alpha baixo
+BC-250: Texturas nivel +0.5
+BC-250: Deepsurface baixo

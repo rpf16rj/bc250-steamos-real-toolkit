@@ -70,6 +70,12 @@ readonly AUDIO_SYSTEM_LOGICAL_ADDRESS=5
 # the other, or the keypress can be disabled while keeping the replug.
 readonly HOTPLUG_ON_POWER_ON="${BC250_CEC_HOTPLUG_ON_POWER_ON:-1}"
 readonly HOTPLUG_ON_ACTIVE_SOURCE="${BC250_CEC_HOTPLUG_ON_ACTIVE_SOURCE:-1}"
+# Skip the first relink of each trigger after a system sleep (S3). Measured
+# 2026-12-10: waking the board with the TV off and then turning the TV on
+# made the power-on retrain hang the whole board (orange LED, no picture),
+# 3 of 3 times; without the retrain the picture came back by itself.
+readonly SKIP_RELINK_AFTER_SLEEP="${BC250_CEC_SKIP_RELINK_AFTER_SLEEP:-1}"
+readonly SUSPEND_COUNT_FILE=/sys/power/suspend_stats/success
 # How the two settings above relink: "retrain" (default) or "hotplug" (the
 # full replug this daemon used before 2026-10-04). The HOTPLUG_ON_* names
 # predate the retrain and are kept so existing configs keep working.
@@ -214,8 +220,10 @@ query_power_state() {
     local dev="$1" out
     out="$(cec-ctl -d "$dev" --to "$TV_LOGICAL_ADDRESS" --give-device-power-status 2>&1)" || true
     if grep -qE 'unconfigured' <<<"$out"; then
-        log "adapter lost its logical address claim; re-claiming"
-        claim_logical_address "$dev"
+        # Both to stderr / nowhere: the caller captures this function's stdout as the state
+        # (claim_logical_address prints the physical address). From MastaG b45d3cf (#16).
+        log "adapter lost its logical address claim; re-claiming" >&2
+        claim_logical_address "$dev" >/dev/null
         out="$(cec-ctl -d "$dev" --to "$TV_LOGICAL_ADDRESS" --give-device-power-status 2>&1)" || true
     fi
     if grep -qE 'pwr-state: on\b' <<<"$out"; then
@@ -283,6 +291,17 @@ switch_input_to_us() {
 # briefly misread as an off->on blip and fire the custom command a
 # second time even though the replug itself was correctly cooldown-
 # suppressed.
+# True once per trigger source after each system sleep: the kernel's count
+# of successful suspends moved since this source last looked. The baseline
+# is written at startup (main), so a sleep before the first trigger counts.
+slept_since_last_trigger() {
+    local f="$TRIGGER_STATE_FILE.$1.sleeps" now_n last_n
+    now_n="$(cat "$SUSPEND_COUNT_FILE" 2>/dev/null)" || return 1
+    last_n="$(cat "$f" 2>/dev/null || true)"
+    printf '%s\n' "$now_n" > "$f" 2>/dev/null || true
+    [[ -n "$last_n" && "$now_n" != "$last_n" ]]
+}
+
 fire_trigger() {
     local trigger_path="$1" connector="$2" cec_dev="$3" own_addr="$4" source="$5" reason="$6"
     local do_hotplug do_wake do_switch_input do_custom_command now last state_file
@@ -319,7 +338,11 @@ fire_trigger() {
     if (( now - last >= TRIGGER_COOLDOWN_S )); then
         log "$reason"
         if [[ "$do_hotplug" == 1 ]]; then
-            relink "$trigger_path" "$connector"
+            if [[ "$SKIP_RELINK_AFTER_SLEEP" == 1 ]] && slept_since_last_trigger "$source"; then
+                log "first $source trigger since a system sleep: not relinking (a relink here can hang the board)"
+            else
+                relink "$trigger_path" "$connector"
+            fi
         fi
         printf '%s\n' "$now" > "$state_file"
         if [[ "$do_wake" == 1 ]]; then
@@ -364,6 +387,8 @@ poll_power_loop() {
 
     while :; do
         state="$(query_power_state "$cec_dev")"
+        # Only a known state counts; anything else (stray output) keeps the previous one.
+        case $state in on | off | unknown) ;; *) state=${prev_state:-unknown} ;; esac
 
         if (( baseline_set )); then
             if [[ "$prev_state" != on && "$state" == on ]]; then
@@ -478,6 +503,11 @@ main() {
     own_addr="$(own_physical_address "$cec_dev")"
 
     mkdir -p "$(dirname "$TRIGGER_STATE_FILE")"
+    # Suspend-count baseline per trigger source (see slept_since_last_trigger).
+    local src
+    for src in power_on active_source; do
+        cat "$SUSPEND_COUNT_FILE" > "$TRIGGER_STATE_FILE.$src.sleeps" 2>/dev/null || true
+    done
 
     poll_power_loop "$cec_dev" "$trigger_path" "$connector" "$own_addr" &
     local poll_pid=$!

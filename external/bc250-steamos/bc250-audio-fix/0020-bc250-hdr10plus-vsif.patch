@@ -1,0 +1,345 @@
+BC-250: HDR10+ dynamic metadata VSIF over DisplayPort (MastaG linux-cachyos-bc250 0042, 7.2.7)
+
+A TV behind the DP to HDMI 2.1 converter only switches to HDR10+ when the HDR10+ vendor
+InfoFrame comes with the HDR10 static metadata. A generic SDP slot (6) carries one
+27-byte VSIF while HDR10 is active: per frame from the connector blob property
+BC250_HDR10PLUS_VSIF, or the fixed amdgpu.bc250_hdr10plus_vsif payload (read-only, set at
+load). Off by default: no blob and an empty parameter program nothing.
+Port: 7.2.7 has the connector code in amdgpu_dm.c (7.3 split it into
+amdgpu_dm_connector.c); the commit-tail and connector-reset hunks were rewritten
+against 7.2.7's code (ALLM check, kfree(state)).
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index eccb76c5..26f16b0d 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -8567,6 +8567,19 @@ amdgpu_dm_connector_detect(struct drm_connector *connector, bool force)
+ 			connector_status_disconnected);
+ }
+ 
++/*
++ * BC-250: per-frame HDR10+ VSIF payload (27 bytes: OUI 8b 84 90 + 24).
++ * Created once, with the first device's drm_device: fine for a single-GPU board.
++ */
++static struct drm_property *bc250_h10p_prop;
++
++static void bc250_connector_destroy_state(struct drm_connector *connector,
++					  struct drm_connector_state *state)
++{
++	drm_property_blob_put(to_dm_connector_state(state)->bc250_h10p_blob);
++	drm_atomic_helper_connector_destroy_state(connector, state);
++}
++
+ int amdgpu_dm_connector_atomic_set_property(struct drm_connector *connector,
+ 					    struct drm_connector_state *connector_state,
+ 					    struct drm_property *property,
+@@ -8628,6 +8641,24 @@ int amdgpu_dm_connector_atomic_set_property(struct drm_connector *connector,
+ 			dm_new_state->abm_level = val;
+ 		}
+ 		ret = 0;
++	} else if (bc250_h10p_prop && property == bc250_h10p_prop) {
++		struct drm_property_blob *blob = NULL;
++
++		if (val) {
++			const u8 *d;
++
++			blob = drm_property_lookup_blob(dev, val);
++			if (!blob)
++				return -EINVAL;
++			d = blob->data;
++			if (blob->length != 27 || d[0] != 0x8b || d[1] != 0x84 || d[2] != 0x90) {
++				drm_property_blob_put(blob);
++				return -EINVAL;
++			}
++		}
++		drm_property_blob_put(dm_new_state->bc250_h10p_blob);
++		dm_new_state->bc250_h10p_blob = blob;
++		ret = 0;
+ 	}
+ 
+ 	return ret;
+@@ -8677,6 +8708,9 @@ int amdgpu_dm_connector_atomic_get_property(struct drm_connector *connector,
+ 			*val = (dm_state->abm_level != ABM_LEVEL_IMMEDIATE_DISABLE) ?
+ 				dm_state->abm_level : 0;
+ 		ret = 0;
++	} else if (bc250_h10p_prop && property == bc250_h10p_prop) {
++		*val = dm_state->bc250_h10p_blob ? dm_state->bc250_h10p_blob->base.id : 0;
++		ret = 0;
+ 	}
+ 
+ 	return ret;
+@@ -8840,6 +8874,8 @@ void amdgpu_dm_connector_funcs_reset(struct drm_connector *connector)
+ 	if (connector->state)
+ 		__drm_atomic_helper_connector_destroy_state(connector->state);
+ 
++	if (state)
++		drm_property_blob_put(state->bc250_h10p_blob);
+ 	kfree(state);
+ 
+ 	state = kzalloc_obj(*state);
+@@ -8888,6 +8924,8 @@ amdgpu_dm_connector_atomic_duplicate_state(struct drm_connector *connector)
+ 	new_state->underscan_vborder = state->underscan_vborder;
+ 	new_state->vcpi_slots = state->vcpi_slots;
+ 	new_state->pbn = state->pbn;
++	if (state->bc250_h10p_blob)
++		drm_property_blob_get(state->bc250_h10p_blob);
+ 	return &new_state->base;
+ }
+ 
+@@ -8965,7 +9003,7 @@ static const struct drm_connector_funcs amdgpu_dm_connector_funcs = {
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+ 	.destroy = amdgpu_dm_connector_destroy,
+ 	.atomic_duplicate_state = amdgpu_dm_connector_atomic_duplicate_state,
+-	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++	.atomic_destroy_state = bc250_connector_destroy_state,
+ 	.atomic_set_property = amdgpu_dm_connector_atomic_set_property,
+ 	.atomic_get_property = amdgpu_dm_connector_atomic_get_property,
+ 	.late_register = amdgpu_dm_connector_late_register,
+@@ -10158,6 +10196,13 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+ 	    connector_type == DRM_MODE_CONNECTOR_DisplayPort ||
+ 	    connector_type == DRM_MODE_CONNECTOR_eDP) {
+ 		drm_connector_attach_hdr_output_metadata_property(&aconnector->base);
++		if (connector_type != DRM_MODE_CONNECTOR_eDP && !aconnector->mst_root) {
++			if (!bc250_h10p_prop)
++				bc250_h10p_prop = drm_property_create(dm->ddev, DRM_MODE_PROP_BLOB,
++								      "BC250_HDR10PLUS_VSIF", 0);
++			if (bc250_h10p_prop)
++				drm_object_attach_property(&aconnector->base.base, bc250_h10p_prop, 0);
++		}
+ 
+ 		if (!aconnector->mst_root) {
+ 			drm_connector_attach_vrr_capable_property(&aconnector->base);
+@@ -12380,6 +12425,23 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 		hdr_changed =
+ 			!drm_connector_atomic_hdr_metadata_equal(old_con_state, new_con_state);
+ 
++		/* BC-250: per-frame HDR10+ VSIF payload from the connector blob */
++		{
++			struct dc_stream_state *bs = dm_new_crtc_state->stream;
++			const struct drm_property_blob *bb = dm_new_con_state->bc250_h10p_blob;
++			bool bv = bb && bb->length == sizeof(bs->bc250_h10p);
++
++			if (bs && (bv != bs->bc250_h10p_valid ||
++				   (bv && memcmp(bb->data, bs->bc250_h10p, sizeof(bs->bc250_h10p))))) {
++				bs->bc250_h10p_valid = bv;
++				if (bv)
++					memcpy(bs->bc250_h10p, bb->data, sizeof(bs->bc250_h10p));
++				drm_dbg_driver(dev, "HDR10+ VSIF %s: %*phN\n", bv ? "set" : "cleared",
++					       (int)sizeof(bs->bc250_h10p), bs->bc250_h10p);
++				hdr_changed = true;
++			}
++		}
++
+ 		allm_changed = dm_conn->hdmi_allm_capable &&
+ 			       (new_con_state->allm_mode != old_con_state->allm_mode);
+ 
+@@ -12971,6 +13033,19 @@ static int dm_update_crtc_state(struct amdgpu_display_manager *dm,
+ 		if (ret)
+ 			goto fail;
+ 
++		/*
++		 * BC-250: a new stream starts without the HDR10+ VSIF payload and
++		 * the commit tail only copies it on non-modeset commits, so carry
++		 * the connector blob over here (HDR on is itself a modeset).
++		 */
++		if (dm_new_conn_state->bc250_h10p_blob &&
++		    dm_new_conn_state->bc250_h10p_blob->length == sizeof(new_stream->bc250_h10p)) {
++			memcpy(new_stream->bc250_h10p,
++			       dm_new_conn_state->bc250_h10p_blob->data,
++			       sizeof(new_stream->bc250_h10p));
++			new_stream->bc250_h10p_valid = true;
++		}
++
+ 		/*
+ 		 * If we already removed the old stream from the context
+ 		 * (and set the new stream to NULL) then we can't reuse
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index 2a57d34c..24319ef8 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -1094,6 +1094,7 @@ struct dm_connector_state {
+ 	uint8_t abm_level;
+ 	int vcpi_slots;
+ 	uint64_t pbn;
++	struct drm_property_blob *bc250_h10p_blob;
+ };
+ 
+ #define to_dm_connector_state(x)\
+diff --git a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+index 8eae9a1a..5bf431f7 100644
+--- a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
++++ b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+@@ -23,6 +23,8 @@
+  *
+  */
+ 
++#include <linux/hex.h>
++#include <linux/moduleparam.h>
+ #include "dm_services.h"
+ 
+ #include "resource.h"
+@@ -5175,6 +5177,67 @@ struct clock_source *dc_resource_find_first_free_pll(
+ 	return NULL;
+ }
+ 
++/*
++ * BC-250: HDR10+ vendor-specific InfoFrame, sent as a DP InfoFrame SDP while
++ * the stream carries HDR10 static metadata. The 27-byte payload (IEEE OUI
++ * 90-84-8B, LSB first, then 24 bytes of HDR10+ metadata) comes from the
++ * amdgpu.bc250_hdr10plus_vsif parameter as 54 hex digits (separators are
++ * ignored). Empty (default): nothing is sent and nothing changes. The packet
++ * is rebuilt whenever the stream's info frames are rebuilt (e.g. an HDR toggle).
++ */
++static char *bc250_hdr10plus_vsif;
++module_param_named(bc250_hdr10plus_vsif, bc250_hdr10plus_vsif, charp, 0444);
++MODULE_PARM_DESC(bc250_hdr10plus_vsif,
++	"HDR10+ VSIF payload (27 bytes as 54 hex digits, starts 8b8490) sent as a DP InfoFrame SDP while HDR10 is active; empty = off");
++
++static void set_bc250_hdr10plus_info_packet(
++		struct dc_info_packet *info_packet,
++		const struct dc_stream_state *stream)
++{
++	const char *s = READ_ONCE(bc250_hdr10plus_vsif);
++	u8 vsif[27];
++	int n = 0, hi = -1;
++
++	if (!stream->hdr_static_metadata.valid)
++		return;
++	if (stream->bc250_h10p_valid) {
++		memcpy(vsif, stream->bc250_h10p, sizeof(vsif));
++		goto build;
++	}
++	if (!s || !*s)
++		return;
++
++	for (; *s; s++) {
++		int v = hex_to_bin(*s);
++
++		if (v < 0)
++			continue;
++		if (hi < 0) {
++			hi = v;
++			continue;
++		}
++		if (n >= sizeof(vsif))
++			return;
++		vsif[n++] = (hi << 4) | v;
++		hi = -1;
++	}
++	if (n != sizeof(vsif) || hi >= 0)
++		return;
++	if (vsif[0] != 0x8b || vsif[1] != 0x84 || vsif[2] != 0x90)
++		return;
++
++build:
++	memset(info_packet, 0, sizeof(*info_packet));
++	info_packet->hb0 = 0x00;		/* SDP id */
++	info_packet->hb1 = 0x81;		/* InfoFrame type: vendor specific */
++	info_packet->hb2 = 0x1d;		/* payload len - 1 */
++	info_packet->hb3 = 0x13 << 2;		/* SDP version 1.3 */
++	info_packet->sb[0] = 0x01;		/* InfoFrame version */
++	info_packet->sb[1] = sizeof(vsif);	/* InfoFrame length */
++	memcpy(&info_packet->sb[2], vsif, sizeof(vsif));
++	info_packet->valid = true;
++}
++
+ void resource_build_info_frame(struct pipe_ctx *pipe_ctx)
+ {
+ 	enum signal_type signal = SIGNAL_TYPE_NONE;
+@@ -5191,6 +5254,7 @@ void resource_build_info_frame(struct pipe_ctx *pipe_ctx)
+ 	info->hfvsif.valid = false;
+ 	info->vtem.valid = false;
+ 	info->adaptive_sync.valid = false;
++	info->bc250_hdr10plus.valid = false;
+ 	signal = pipe_ctx->stream->signal;
+ 
+ 	if (pipe_ctx->stream->ctx->dc->res_pool->funcs->get_vstartup_for_pipe)
+@@ -5217,6 +5281,9 @@ void resource_build_info_frame(struct pipe_ctx *pipe_ctx)
+ 		set_spd_info_packet(&info->spd, pipe_ctx->stream);
+ 
+ 		set_hdr_static_info_packet(&info->hdrsmd, pipe_ctx->stream);
++		if (signal != SIGNAL_TYPE_EDP)
++			set_bc250_hdr10plus_info_packet(&info->bc250_hdr10plus,
++							pipe_ctx->stream);
+ 		set_adaptive_sync_info_packet(&info->adaptive_sync,
+ 										pipe_ctx->stream,
+ 										info,
+diff --git a/drivers/gpu/drm/amd/display/dc/dc_stream.h b/drivers/gpu/drm/amd/display/dc/dc_stream.h
+index ca0795ed..1ead6d5d 100644
+--- a/drivers/gpu/drm/amd/display/dc/dc_stream.h
++++ b/drivers/gpu/drm/amd/display/dc/dc_stream.h
+@@ -198,6 +198,8 @@ struct dc_stream_state {
+ 	struct dc_info_packet hdr_static_metadata;
+ 	PHYSICAL_ADDRESS_LOC dmdata_address;
+ 	bool   use_dynamic_meta;
++	u8 bc250_h10p[27];	/* per-frame HDR10+ VSIF payload (BC-250) */
++	bool bc250_h10p_valid;
+ 
+ 	struct dc_transfer_func out_transfer_func;
+ 	struct colorspace_transform gamut_remap_matrix;
+diff --git a/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.c b/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.c
+index d913f065..d97d8c09 100644
+--- a/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.c
++++ b/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.c
+@@ -759,6 +759,16 @@ void enc1_stream_encoder_update_dp_info_packets(
+ 				5,  /* packetIndex */
+ 				&info_frame->adaptive_sync);
+ 
++	/* BC-250: HDR10+ vendor InfoFrame SDP in packet 6 (4 is the immediate
++	 * SDP, 5 adaptive sync, 7 the DSC PPS). The slot is touched only while
++	 * HDR10+ is, or was just, sent, so nothing changes without it.
++	 */
++	if (info_frame->bc250_hdr10plus.valid)
++		enc1_update_generic_info_packet(
++				enc1,
++				6,  /* packetIndex */
++				&info_frame->bc250_hdr10plus);
++
+ 	/* enable/disable transmission of packet(s).
+ 	 * If enabled, packet transmission begins on the next frame
+ 	 */
+@@ -766,6 +776,10 @@ void enc1_stream_encoder_update_dp_info_packets(
+ 	REG_UPDATE(DP_SEC_CNTL, DP_SEC_GSP2_ENABLE, info_frame->spd.valid);
+ 	REG_UPDATE(DP_SEC_CNTL, DP_SEC_GSP3_ENABLE, info_frame->hdrsmd.valid);
+ 	REG_UPDATE(DP_SEC_CNTL, DP_SEC_GSP5_ENABLE, info_frame->adaptive_sync.valid);
++	if (info_frame->bc250_hdr10plus.valid || enc1->bc250_hdr10plus_sent)
++		REG_UPDATE(DP_SEC_CNTL, DP_SEC_GSP6_ENABLE,
++			   info_frame->bc250_hdr10plus.valid);
++	enc1->bc250_hdr10plus_sent = info_frame->bc250_hdr10plus.valid;
+ 
+ 	/* This bit is the master enable bit.
+ 	 * When enabling secondary stream engine,
+@@ -881,6 +895,8 @@ void enc1_stream_encoder_stop_dp_info_packets(
+ 	struct dcn10_stream_encoder *enc1 = DCN10STRENC_FROM_STRENC(enc);
+ 	uint32_t value = 0;
+ 
++	enc1->bc250_hdr10plus_sent = false;
++
+ 	REG_SET_10(DP_SEC_CNTL, 0,
+ 		DP_SEC_GSP0_ENABLE, 0,
+ 		DP_SEC_GSP1_ENABLE, 0,
+diff --git a/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.h b/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.h
+index 75536750..80596652 100644
+--- a/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.h
++++ b/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.h
+@@ -631,6 +631,7 @@ struct dcn10_stream_encoder {
+ 	const struct dcn10_stream_enc_registers *regs;
+ 	const struct dcn10_stream_encoder_shift *se_shift;
+ 	const struct dcn10_stream_encoder_mask *se_mask;
++	bool bc250_hdr10plus_sent;
+ };
+ 
+ void dcn10_stream_encoder_construct(
+diff --git a/drivers/gpu/drm/amd/display/dc/inc/hw/stream_encoder.h b/drivers/gpu/drm/amd/display/dc/inc/hw/stream_encoder.h
+index 2b95cb11..890b725c 100644
+--- a/drivers/gpu/drm/amd/display/dc/inc/hw/stream_encoder.h
++++ b/drivers/gpu/drm/amd/display/dc/inc/hw/stream_encoder.h
+@@ -102,6 +102,8 @@ struct encoder_info_frame {
+ 	struct dc_info_packet hdrsmd;
+ 	/* Adaptive Sync SDP*/
+ 	struct dc_info_packet adaptive_sync;
++	/* BC-250: HDR10+ vendor InfoFrame as a DP SDP (DIO generic packet 6) */
++	struct dc_info_packet bc250_hdr10plus;
+ 	struct enc_sdp_line_num sdp_line_num;
+ 	bool firmware_controlled_hdr_info_packet;
+ };

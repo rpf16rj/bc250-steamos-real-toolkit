@@ -7,6 +7,86 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
+## v1.15.0 — 2026-12-10
+
+**HDR10+ no Modo Jogo, sleep S3 de verdade, a barra de LED no WLED e o KytyPS5-Native pelo fork do toolkit:**
+
+- **HDR10+ no Modo Jogo** (Extras → P, experimental): compila a mesma versão do gamescope
+  do SteamOS com o patch de metadados dinâmicos do van-i0 (container podman sem root usando
+  os repositórios do SteamOS; nada no rootfs somente leitura), para o caminho HDR10+ do
+  Combined Fix receber metadados de verdade a cada frame e TVs HDR10+ mostrarem HDR10+ em
+  vez de HDR. Fica em `/var/lib/bc250/hdr10plus` e entra via `~/.config/environment.d`;
+  quando uma atualização do SteamOS troca o gamescope, volta sozinho para o da Valve até
+  recompilar. Para desfazer, use Reverter ou apague o arquivo do environment.d.
+- **Barra de LED → WLED** (Extras → L): instala o [steamos-led-wled](https://github.com/rpf16rj/steamos-led-wled)
+  (a barra de LED da Steam espelhada numa fita WLED: animações de boot/sleep/despertar, brilho
+  laranja de repouso estilo PS5 durante o sleep, azul→branco enquanto um jogo do
+  KytyPS5-Native roda). A atualização troca só o servidor e mantém suas configurações do WLED.
+  A v1.0.8 deixa o brilho de repouso confiável (armado no WLED antes de a rede cair no sleep,
+  então a barra não volta mais para o arco-íris).
+- **BC-250 Sleep** (Extras → S), do [superkeka/bc250-sleep](https://github.com/superkeka/bc250-sleep)
+  v1.2.3, fixado e com checksum como na v0.41.0 do keyboardspecialist. O Suspender da Steam
+  vira ACPI S3 (ou hibernação) e o Desligar pode virar um desligamento de ~5 W que um
+  controle USB (porta USB 3.0 azul) liga de novo. Menu: instalar/atualizar, status, modo de
+  suspensão, modo de desligar, recompilar módulos, reverter. O Fix ACPI mantém a tabela S3
+  ao refazer o override; reverter o Fix ACPI (e o Revert All, e a entrada de recovery)
+  remove o Sleep antes. Com o desbloqueio de núcleos por software a placa fica em 6c/12t
+  depois de qualquer suspensão até reiniciar (a máscara volta a cada desligamento), por
+  isso o S3 continua sendo o padrão. A instalação também garante `nvme.poll_queues=1` na
+  linha do kernel (sem ele o Sleep se recusava a dormir) e que o overclock da CPU e o
+  governor da GPU sejam reiniciados a cada vez que a placa acorda (a suspensão zera o SMU).
+- **BC-250 Sleep: sem travar na correção de disco ao acordar**: com `nvme.poll_queues=1` (8 núcleos)
+  a correção de disco do despertar desligava a CPU 1 duas vezes e a placa podia travar ao
+  religá-la. O toolkit agora aplica um patch no bc250-sleep v1.2.3 fixado para cada CPU ser
+  ciclada uma vez só (`external/bc250-steamos/bc250-sleep-patches/`); reinstale o BC-250 Sleep
+  para recebê-lo.
+- **CEC: sem travar ao ligar a TV depois de um sleep**: acordar a placa com a TV desligada e
+  depois ligar a TV fazia o retrain do link do daemon CEC travar a placa (LED laranja, sem
+  imagem). Agora o primeiro relink de cada gatilho depois de um sleep é pulado; a imagem
+  volta sem ele (`BC250_CEC_SKIP_RELINK_AFTER_SLEEP=0` volta ao comportamento antigo).
+  Também corrige um erro de sintaxe no hook de sleep do receiver da mudança anterior.
+- **Receiver seguindo a suspensão via CEC** agora funciona também com o BC-250 Sleep: o hook
+  de suspender/acordar do amp é acionado pelo `bc250-cec-amp-sleep.service` (ligado ao
+  `sleep.target`), já que o BC-250 Sleep entra em S3 sem o `systemd-sleep` e seus hooks. O
+  receiver agora também obedece às opções de HDMI-CEC da própria Steam: standby no sleep só
+  com "desligar a TV ao suspender" ligado, e acorda só com "ligar a TV ao retomar" ligado
+  (a configuração mesclada do cecd, a mesma regra da TV).
+- **Sincronização com o MastaG (10/dez)** — kernel (ports para o 7.2.7, aplicados por último
+  no build do Combined Fix): correção do scanout RGBA8888 (tela rosa e congelada depois de
+  conectar o monitor tarde, no KWin; MastaG 0039), modo de alinhamento DWORD por processo,
+  que o KytyPS5-Native liga nas suas VMIDs (atomics desalinhados não travam mais uma fila;
+  0041), e metadados dinâmicos HDR10+ por DisplayPort, opcionais (0042, desligado sem um
+  blob no conector ou `amdgpu.bc250_hdr10plus_vsif`). **Mesa main**: o menu de modo de mesh
+  ganha a opção 3 (novo padrão) — o Mesa git do dia com a série `patches/mesa-git` atual do
+  MastaG (DirectMesh, FSR4), sem pin e compilado na hora, voltando sozinho para o conjunto
+  fixado do 26.2.4 se não compilar; a linha de status mostra qual está instalado. **CEC**:
+  sem falso "TV ligou" quando o adaptador recupera o endereço (tela piscando e áudio HDMI
+  caindo do nada). **Kyty**: `vm.compact_unevictable_allowed = 0` opcional, para a
+  compactação nunca mover a memória travada do jogo debaixo das filas da GPU.
+- **KytyPS5-Native do fork**: Instalar KytyPS5-Native agora pergunta a origem — o nightly
+  `bc250` do MastaG (padrão) ou `rpf16rj/KytyPS5-Native` (`bc250-toolkit`: o bc250 mais recente
+  do MastaG com as correções do toolkit, compilado localmente e testado num BC-250 antes de
+  cada release). A escolha fica salva para as atualizações e aparece no menu de Emuladores e
+  no KytyPS5 Status. Com o fork, o **bc250-kyty-tune** é instalado junto: só enquanto um jogo
+  roda ele usa swappiness 10, páginas de 2 MiB para a memória do Kyty, khugepaged mais rápido,
+  governor performance, a interrupção da amdgpu nas CPUs 13-15 e compactação proativa, e
+  devolve todos os valores quando o jogo fecha (opções: `/etc/bc250-kyty-tune.conf`, mantido
+  nas atualizações; removido pelo Revert KytyPS5).
+- **KytyPS5-Native: ksoftirqd acima das threads de tempo real do jogo**
+  (`bc250-ksoftirqd-rt.service`, do bc250-fixes 1-5 da MastaG). O Kyty roda as
+  threads do jogo em prioridade de tempo real; as threads de softirq do kernel
+  esperavam atrás delas e as atualizações de memória da GPU terminavam
+  atrasadas ("live VM flush failed", exit 65/70). Oferecido no Install do Kyty
+  (rode de novo numa instalação existente; o download é pulado), removido no
+  Revert do Kyty e mostrado no Status do Kyty.
+- **KytyPS5-Native: os arquivos de env por jogo ficam no padrão do MastaG.** O
+  Install do Kyty e o "Sync PS5 games to Steam" agora gravam só
+  `KYTY_HLX_PROTON` (o caminho do `proton-cachyos-native-bc250` no SteamOS; o
+  Kyty só procura em `/usr/share/steam`, que é somente leitura).
+  `RADV_DIRECTMESH=1` não é mais adicionado: o caminho de GPU nativa do Kyty
+  roda os shaders do jogo sem o Mesa, então ali ele não tinha efeito. As
+  linhas que já estão nos seus arquivos de env não são mexidas.
+
 ## v1.14.0 — 2026-12-06
 
 **KytyPS5-Native — jogos de mundo aberto com streaming (GTA VI) agora estáveis:**

@@ -128,3 +128,15 @@ Two ways to set amdgpu module params:
 - `pacman -Q` — query installed packages
 - AUR helpers (yay/paru) may not be available
 - Some packages require manual build (e.g., CoolerControl, AIC8800 drivers)
+
+## /usr/local is on the rootfs (measured 2026-12-10, SteamOS 3.9)
+- `findmnt -T /usr/local/bin` → `/` (A/B btrfs): files there are lost on OS updates.
+  `/var/usrlocal/bin` exists but is NOT in PATH.
+- Overriding a session binary (e.g. gamescope) durably: put it under `/var/lib/...` and
+  prepend that dir via `~/.config/environment.d/*.conf` (`PATH=<dir>:$PATH` — the
+  generator expands `$PATH`; verified with 30-systemd-environment-d-generator).
+  gamescope-session is a systemd user service and resolves `gamescope` through that PATH.
+- Building against host libs without root: SteamOS strips headers/.pc files; use a
+  podman Arch container with the host's pacman.conf (minus DBPath), mirrorlist and
+  /etc/pacman.d/gnupg/{pubring,trustdb}.gpg, then `pacman -Syuu` (downgrades to SteamOS's
+  versions). See bc250-hdr10plus/build-gamescope.sh.

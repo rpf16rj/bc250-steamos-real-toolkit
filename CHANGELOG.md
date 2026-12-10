@@ -7,6 +7,81 @@ before the toolkit adopted numbered releases.
 
 🇧🇷 Prefere português? Leia o [CHANGELOG.pt-br.md](./CHANGELOG.pt-br.md).
 
+## v1.15.0 — 2026-12-10
+
+**HDR10+ in Game Mode, real S3 sleep, the LED bar on WLED, and KytyPS5-Native from the toolkit's fork:**
+
+- **HDR10+ for Game Mode** (Extras → P, experimental): builds SteamOS's own gamescope
+  version plus van-i0's dynamic-metadata patch (rootless podman container on SteamOS's
+  repos; nothing on the read-only rootfs), so the Combined Fix's HDR10+ path gets real
+  per-frame metadata and HDR10+ TVs show HDR10+ instead of HDR. Lives in
+  `/var/lib/bc250/hdr10plus` and is picked up through `~/.config/environment.d`; after a
+  SteamOS update changes gamescope it falls back to Valve's binary on its own until
+  rebuilt. Revert, or just delete the environment.d file, to go back.
+- **LED bar → WLED** (Extras → L): installs [steamos-led-wled](https://github.com/rpf16rj/steamos-led-wled)
+  (Steam's LED bar mirrored to a WLED strip: boot/sleep/wake animations, a PS5-style orange
+  rest glow while asleep, blue→white while a KytyPS5-Native game runs). Updating swaps only
+  the server and keeps your WLED settings. v1.0.8 makes the rest glow reliable (armed in WLED
+  before the network goes down at sleep, so the bar no longer falls back to a rainbow).
+- **BC-250 Sleep** (Extras → S), from [superkeka/bc250-sleep](https://github.com/superkeka/bc250-sleep)
+  v1.2.3, pinned and checksum-verified like keyboardspecialist's v0.41.0. Steam's Sleep
+  becomes ACPI S3 (or hibernation) and Power Off can become a ~5 W power-off a USB gamepad
+  (blue USB 3.0 port) switches on. Menu: install/update, status, sleep mode, power-off mode,
+  module rebuild, revert. The ACPI Fix keeps the S3 table when it rebuilds its override;
+  reverting the ACPI Fix (and Revert All, and the recovery entry) removes Sleep first.
+  With the software CPU core unlock the board runs 6c/12t after any sleep until the next
+  reboot (the unlock mask resets on every power-off), so S3 stays the default.
+  The install also makes sure `nvme.poll_queues=1` is on the kernel command line (without
+  it Sleep refused to sleep) and that the CPU overclock and GPU governor are restarted after
+  every wake-up (a sleep resets the SMU).
+- **BC-250 Sleep: no hang in the disk fix after waking**: with `nvme.poll_queues=1` (8 cores) the
+  wake-up's disk fix took CPU 1 offline twice and the board could hang bringing it back. The
+  toolkit now patches the pinned bc250-sleep v1.2.3 so each CPU is cycled once
+  (`external/bc250-steamos/bc250-sleep-patches/`); reinstall BC-250 Sleep to get it.
+- **CEC: no hang when the TV is turned on after a sleep**: waking the board with the TV off
+  and then turning the TV on made the CEC daemon's link retrain hang the board (orange LED,
+  no picture). The first relink of each trigger after a system sleep is now skipped; the
+  picture comes back without it (`BC250_CEC_SKIP_RELINK_AFTER_SLEEP=0` restores the old
+  behavior). Also fixes a syntax error in the receiver sleep hook from the previous change.
+- **CEC receiver follow on sleep** now also works with BC-250 Sleep: the amp suspend/resume
+  hook is driven by `bc250-cec-amp-sleep.service` (bound to `sleep.target`), since BC-250
+  Sleep enters S3 without `systemd-sleep` and its hooks. The receiver now also obeys Steam's
+  own HDMI-CEC toggles: standby on sleep only while "standby TV on suspend" is on, wake on
+  resume only while "wake TV on resume" is on (cecd's merged config, the TV's own rule).
+- **MastaG sync (Dec 10)** — kernel (7.2.7 ports, applied last in the Combined Fix build):
+  RGBA8888 scanout fix (pink, frozen screen after a late display hotplug under KWin;
+  MastaG 0039), per-process DWORD alignment mode that KytyPS5-Native turns on for its
+  VMIDs (misaligned atomics no longer hang a queue; 0041), opt-in HDR10+ dynamic metadata
+  over DisplayPort (0042, off unless a connector blob or `amdgpu.bc250_hdr10plus_vsif` is
+  set). **Mesa main**: the mesh-mode menu gets option 3 (new default) — today's Mesa git
+  plus MastaG's current `patches/mesa-git` series (DirectMesh, FSR4), unpinned and built
+  from source, with an automatic fallback to the pinned 26.2.4 set when it does not build;
+  the status line shows which one is installed. **CEC**: no false display power-on after
+  the adapter re-claims its address (a random short blank and HDMI audio drop). **Kyty**:
+  optional `vm.compact_unevictable_allowed = 0`, so compaction never migrates the game's
+  locked GPU memory under its queues.
+- **KytyPS5-Native from the fork**: Install KytyPS5-Native now asks for the source —
+  MastaG's `bc250` nightly (default) or `rpf16rj/KytyPS5-Native` (`bc250-toolkit`: MastaG's
+  latest bc250 plus the toolkit's fixes, built locally and tested on a BC-250 before each
+  release). The choice is remembered for updates and shown in the Emulators menu and in
+  KytyPS5 Status. With the fork, **bc250-kyty-tune** is installed too: only while a game
+  runs it sets swappiness 10, 2 MiB pages for Kyty's guest memory, faster khugepaged,
+  governor performance, the amdgpu interrupt on CPUs 13-15 and proactive compaction, and
+  puts every value back when the game exits (levers: `/etc/bc250-kyty-tune.conf`, kept on
+  updates; removed by Revert KytyPS5).
+- **KytyPS5-Native: ksoftirqd above the game's real-time threads**
+  (`bc250-ksoftirqd-rt.service`, from MastaG's bc250-fixes 1-5). Kyty runs a
+  game's threads at real-time priority, so the kernel's softirq threads waited
+  behind them and GPU page-table updates finished late ("live VM flush failed",
+  exit 65/70). Offered by Kyty Install (re-run it on an existing install; the
+  download is skipped), removed by Kyty Revert, shown in Kyty Status.
+- **KytyPS5-Native: per-game env files stay MastaG's defaults.** Kyty Install
+  and "Sync PS5 games to Steam" now write only `KYTY_HLX_PROTON` (the SteamOS
+  path to `proton-cachyos-native-bc250`; Kyty looks for it only in the
+  read-only `/usr/share/steam`). `RADV_DIRECTMESH=1` is no longer added: Kyty's
+  native GPU path runs the game's shaders without Mesa, so it had no effect
+  there. Lines already in your env files are left alone.
+
 ## v1.14.0 — 2026-12-06
 
 **KytyPS5-Native — streaming open-world games (GTA VI) now stable:**
