@@ -8735,7 +8735,8 @@ revert_game_tune() {
     [[ -f "$GAME_TUNE_UNIT" || -f "$GAME_TUNE_BIN" || -f "$GAME_TUNE_CONF" ]] || { print_info "Game tune not installed."; return 0; }
     systemctl disable --now "${GAME_TUNE_UNIT##*/}" 2>/dev/null || true   # ExecStopPost restores the values
     rm -f "$GAME_TUNE_UNIT" "$GAME_TUNE_BIN" "$GAME_TUNE_CONF" \
-        /etc/systemd/system.conf.d/bc250-memlock.conf /etc/systemd/user.conf.d/bc250-memlock.conf
+        /etc/systemd/system.conf.d/bc250-memlock.conf /etc/systemd/user.conf.d/bc250-memlock.conf \
+        /etc/systemd/system/user@.service.d/bc250-memlock.conf
     rmdir /etc/bc250 2>/dev/null || true
     systemctl daemon-reload
     print_success "Game tune removed (live values restored)."

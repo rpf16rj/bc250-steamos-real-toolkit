@@ -13,7 +13,13 @@ BC-250 running GTA VI under KytyPS5-Native (2026-12-10).
 Wait the TTM way instead: ttm_bo_vm_reserve() drops mmap_lock, waits
 and returns VM_FAULT_RETRY on a first attempt, and locks interruptibly
 on a retried one, exactly as the 4 KiB fault does, so latency and lock
-order do not change. amdgpu.bc250_huge_wait=0 restores the trylock.
+order do not change. Only under mmap_lock: huge_fault is also called
+under the per-VMA lock (create_huge_pmd has no vmf_can_call_fault gate),
+where ttm_bo_vm_reserve would drop an mmap_lock the fault does not hold.
+That corrupted the process's mmap_lock and hung KytyPS5-Native in D
+state on the first test (2026-12-10). There it falls back; the 4 KiB
+fault retries under mmap_lock and calls huge_fault again with it held.
+amdgpu.bc250_huge_wait=0 restores the trylock.
 
 [bc250-steamos-real-toolkit] Toolkit original, on top of 0015; not in
 MastaG's series.
@@ -39,7 +45,7 @@ MastaG's series.
  static vm_fault_t amdgpu_gem_huge_fault(struct vm_fault *vmf, unsigned int order)
  {
  	struct ttm_buffer_object *bo = vmf->vma->vm_private_data;
-@@ -312,10 +324,23 @@
+@@ -312,10 +324,29 @@
  		WRITE_ONCE(amdgpu_bc250_huge_ddev, ddev);
  	if (!READ_ONCE(amdgpu_bc250_huge_fault))
  		return VM_FAULT_FALLBACK;
@@ -50,7 +56,13 @@ MastaG's series.
 -		goto out;
 +		vm_fault_t r;
 +
-+		if (!READ_ONCE(amdgpu_bc250_huge_wait)) {
++		/*
++		 * Only under mmap_lock: a per-VMA-lock fault reaches huge_fault too (create_huge_pmd has
++		 * no vmf_can_call_fault gate), and ttm_bo_vm_reserve would drop an mmap_lock it does not
++		 * hold. Falling back there is safe: the 4 KiB fault retries under mmap_lock, which calls
++		 * huge_fault again with it held.
++		 */
++		if (!READ_ONCE(amdgpu_bc250_huge_wait) || (vmf->flags & FAULT_FLAG_VMA_LOCK)) {
 +			BC250_HUGE_WHY(1);
 +			goto out;
 +		}

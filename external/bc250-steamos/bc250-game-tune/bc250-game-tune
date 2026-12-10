@@ -24,8 +24,13 @@ OLD_UNIT=/etc/systemd/system/bc250-kyty-tune.service
 # Memlock limit for the Steam session (system and user managers): KytyPS5-Native locks the pages the GPU reads
 # straight from guest memory (userptr). SteamOS's hard limit is 8 MiB, so the rest stays movable, and a moved page
 # stops Kyty's KFD queues until amdgpu's ring timeout (exit 70). The soft limit stays 8 MiB for everything else;
-# Kyty raises its own up to the hard one. Takes effect at the next login.
-MEMLOCK_DROPINS=(/etc/systemd/system.conf.d/bc250-memlock.conf /etc/systemd/user.conf.d/bc250-memlock.conf)
+# Kyty raises its own up to the hard one. SteamOS caps the user manager itself (user@.service.d/20-ulimit.conf:
+# LimitMEMLOCK=204800K), which bounds everything it starts, so both the manager's limit and its default change.
+# Takes effect after a reboot.
+MEMLOCK_USER_SVC=/etc/systemd/system/user@.service.d/bc250-memlock.conf
+MEMLOCK_USER_CONF=/etc/systemd/user.conf.d/bc250-memlock.conf
+MEMLOCK_DROPINS=("$MEMLOCK_USER_SVC" "$MEMLOCK_USER_CONF")
+MEMLOCK_OLD_DROPIN=/etc/systemd/system.conf.d/bc250-memlock.conf   # first attempt (system default): not needed
 MEMLOCK_LIMIT=8M:12G
 KYTY_CPUS=13-15     # the CPUs Kyty keeps for itself (the title runs on 0-12)
 KYTY_CPUMASK=e000
@@ -216,11 +221,12 @@ install() {
     [[ ! -e $CONF && -r $OLD_CONF ]] && . "$OLD_CONF" && log "settings carried over from $OLD_CONF"
     write_conf   # the current values (load_conf read an existing conf) plus any lever added since
     rm -f "$OLD_CONF"
-    local d
-    for d in "${MEMLOCK_DROPINS[@]}"; do
-        mkdir -p "${d%/*}"
-        printf '# bc250-game-tune: KytyPS5-Native locks its GPU-read pages (moved pages stall its queues)\n[Manager]\nDefaultLimitMEMLOCK=%s\n' "$MEMLOCK_LIMIT" > "$d"
-    done
+    mkdir -p "${MEMLOCK_USER_SVC%/*}" "${MEMLOCK_USER_CONF%/*}"
+    printf '# bc250-game-tune: KytyPS5-Native locks its GPU-read pages (moved pages stall its queues)\n[Service]\nLimitMEMLOCK=%s\n' \
+        "${MEMLOCK_LIMIT#*:}" > "$MEMLOCK_USER_SVC"
+    printf '# bc250-game-tune: KytyPS5-Native locks its GPU-read pages (moved pages stall its queues)\n[Manager]\nDefaultLimitMEMLOCK=%s\n' \
+        "$MEMLOCK_LIMIT" > "$MEMLOCK_USER_CONF"
+    rm -f "$MEMLOCK_OLD_DROPIN"
     [[ $0 -ef $BIN ]] || cp "$0" "$BIN"
     chmod 755 "$BIN"
     cat > "$UNIT" <<EOF
@@ -245,7 +251,7 @@ EOF
 remove() {
     [[ $EUID -eq 0 ]] || { echo "run with sudo"; exit 1; }
     systemctl disable --now bc250-game-tune.service 2>/dev/null
-    rm -f "$UNIT" "$BIN" "${MEMLOCK_DROPINS[@]}"
+    rm -f "$UNIT" "$BIN" "${MEMLOCK_DROPINS[@]}" "$MEMLOCK_OLD_DROPIN"
     systemctl daemon-reload
     log "removed (kept $CONF)"
 }
