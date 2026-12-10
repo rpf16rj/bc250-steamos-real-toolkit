@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rpf16rj <rpf16rj@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:30:00 -0300
+Subject: [PATCH] drm/amdgpu: BC-250 2 MiB CPU fault waits for a reserved BO
+
+0015's huge_fault only trylocks the BO's reservation and falls back to
+4 KiB when a CS or GEM_VA holds it. The 4 KiB fault then waits for the
+same reservation (ttm_bo_vm_reserve) and maps 4 KiB into a fresh page
+table, so that 2 MiB cannot take a huge entry again until
+bc250_huge_zap. "BO reserved" was 10907 of 49506 declines (22%) on a
+BC-250 running GTA VI under KytyPS5-Native (2026-12-10).
+
+Wait the TTM way instead: ttm_bo_vm_reserve() drops mmap_lock, waits
+and returns VM_FAULT_RETRY on a first attempt, and locks interruptibly
+on a retried one, exactly as the 4 KiB fault does, so latency and lock
+order do not change. amdgpu.bc250_huge_wait=0 restores the trylock.
+
+[bc250-steamos-real-toolkit] Toolkit original, on top of 0015; not in
+MastaG's series.
+---
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+@@ -299,6 +299,18 @@
+ 	return vmf_insert_pfn_pmd(vmf, pfn, vmf->flags & FAULT_FLAG_WRITE);
+ }
+ 
++/*
++ * BC-250: wait for a reserved BO instead of declining 2 MiB. The 4 KiB fault waits for the same
++ * reservation anyway (ttm_bo_vm_reserve), then maps 4 KiB into a fresh page table, and that 2 MiB
++ * cannot take a huge entry again until bc250_huge_zap. "BO reserved" was 22% of the declines in a
++ * GTA VI session on KytyPS5-Native. Waiting the TTM way (drop mmap_lock, wait, VM_FAULT_RETRY)
++ * keeps the same latency and locking as the 4 KiB path. amdgpu.bc250_huge_wait=0: trylock only.
++ */
++static bool amdgpu_bc250_huge_wait = true;
++module_param_named(bc250_huge_wait, amdgpu_bc250_huge_wait, bool, 0644);
++MODULE_PARM_DESC(bc250_huge_wait,
++		 "2 MiB CPU fault waits for a reserved BO like the 4 KiB fault does (default true)");
++
+ static vm_fault_t amdgpu_gem_huge_fault(struct vm_fault *vmf, unsigned int order)
+ {
+ 	struct ttm_buffer_object *bo = vmf->vma->vm_private_data;
+@@ -312,10 +324,23 @@
+ 		WRITE_ONCE(amdgpu_bc250_huge_ddev, ddev);
+ 	if (!READ_ONCE(amdgpu_bc250_huge_fault))
+ 		return VM_FAULT_FALLBACK;
+-	/* Never waits: a BO reserved by a CS / GEM_VA falls back to the 4 KiB path. */
++	/* A BO reserved by a CS / GEM_VA: wait as the 4 KiB path would, or fall back to it. */
+ 	if (!dma_resv_trylock(bo->base.resv)) {
+-		BC250_HUGE_WHY(1);
+-		goto out;
++		vm_fault_t r;
++
++		if (!READ_ONCE(amdgpu_bc250_huge_wait)) {
++			BC250_HUGE_WHY(1);
++			goto out;
++		}
++		r = ttm_bo_vm_reserve(bo, vmf);
++		if (r == VM_FAULT_RETRY || r == VM_FAULT_NOPAGE)
++			return r;	/* waited (mmap_lock dropped) or interrupted: the fault is retried */
++		if (r) {
++			/* SIGBUS for an unmappable import: the 4 KiB path reports it */
++			BC250_HUGE_WHY(1);
++			goto out;
++		}
++		/* reserved: continue as after a successful trylock */
+ 	}
+ 	ret = VM_FAULT_FALLBACK;
+ 	if (drm_dev_enter(ddev, &idx)) {

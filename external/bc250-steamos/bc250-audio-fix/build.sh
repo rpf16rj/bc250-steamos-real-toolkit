@@ -530,8 +530,11 @@ case "$BASE" in
             # toolkit original: BO CPU mappings at 2 MiB-congruent addresses, so 0015's
             # 2 MiB fault applies (amdgpu.bc250_thp_align=0 turns it off)
             "$HERE/0021-bc250-thp-aligned-bo-mmap.patch"
+            # toolkit original: 0015's 2 MiB fault waits for a reserved BO like the 4 KiB one
+            # (amdgpu.bc250_huge_wait=0 turns it off)
+            "$HERE/0022-bc250-huge-fault-wait-reserved.patch"
         ) ;;
-    *)  echo "note: Kyty VM patches 0010-0017/0021 are 7.2.7-only; skipped on $BASE" ;;
+    *)  echo "note: Kyty VM patches 0010-0017/0021-0022 are 7.2.7-only; skipped on $BASE" ;;
 esac
 if [ "$WITH_GFX1013" = 1 ]; then
     for p in "${GFX1013_PATCHES[@]}"; do
