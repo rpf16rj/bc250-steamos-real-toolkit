@@ -7774,6 +7774,7 @@ install_fsr4_launch_options_plugin() {
 # ==============================================================================
 
 KYTY_REPO="MastaG/KytyPS5-Native"          # 'bc250' branch nightlies (releases/latest)
+KYTY_FORK_REPO="rpf16rj/KytyPS5-Native"    # toolkit owner's fork: 'bc250-toolkit' = MastaG's bc250 + toolkit changes
 KYTY_ASSET="KytyPS5-Native-x86_64.AppImage"
 KYTY_DIR="${REAL_HOME}/Applications/kytyps5-native"
 KYTY_LEGACY_DIR="${REAL_HOME}/Applications/kytyps5-beta"   # dmorazasanchez beta (<= v1.12.0)
@@ -7782,6 +7783,7 @@ KYTY_TTM_PAGES=3670016                     # 14 GiB GTT
 KYTY_AMDGPU_PARAMS="amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0"
 KYTY_CMDLINE_STATE="/var/lib/bc250/kyty-cmdline.prev"
 KYTY_SOFTIRQ_UNIT="/etc/systemd/system/bc250-ksoftirqd-rt.service"
+KYTY_COMPACT_CONF="/etc/sysctl.d/90-bc250-kyty-compact.conf"
 LICHII_REPO="lethevimlet/lichii-bc250"
 LICHII_DIR="${REAL_HOME}/Applications/lichii-bc250"
 LICHII_INSTALL_URL="https://raw.githubusercontent.com/${LICHII_REPO}/main/tools/bc250/bc250-install.sh"
@@ -7854,10 +7856,31 @@ kyty_legacy_cleanup() {
     systemctl daemon-reload
 }
 
+# Which GitHub repo the AppImage comes from: MastaG's nightlies or the fork. The choice is
+# kept in $KYTY_DIR/SOURCE (an update keeps it; Enter picks the current one).
+kyty_source() { cat "$KYTY_DIR/SOURCE" 2>/dev/null || echo "$KYTY_REPO"; }
+
+kyty_pick_source() {
+    local cur; cur=$(kyty_source)
+    local def=1; [[ "$cur" == "$KYTY_FORK_REPO" ]] && def=2
+    echo -e "  ${CYAN}Source:${RESET}"
+    echo -e "  ${DIM}  1) ${KYTY_REPO} — 'bc250' nightly AppImage${RESET}"
+    echo -e "  ${DIM}  2) ${KYTY_FORK_REPO} — fork's 'bc250-toolkit' AppImage (MastaG's bc250 + toolkit fixes)${RESET}"
+    local c; read -rp "  Select source [1/2] (default ${def}): " c
+    case "${c:-$def}" in
+        2) KYTY_SRC_REPO="$KYTY_FORK_REPO" ;;
+        *) KYTY_SRC_REPO="$KYTY_REPO" ;;
+    esac
+    print_info "Using ${KYTY_SRC_REPO}."
+}
+
 install_kyty() {
-    print_step "KYTY" "Install KytyPS5-Native (MastaG bc250 nightly — PS5 emulator)"
-    echo -e "  ${DIM}  MastaG/KytyPS5-Native 'bc250' branch: asset streaming, Steam shortcuts, DualSense${RESET}"
+    print_step "KYTY" "Install KytyPS5-Native (BC-250 AppImage — PS5 emulator)"
+    echo -e "  ${DIM}  KytyPS5-Native for the BC-250: asset streaming, Steam shortcuts, DualSense${RESET}"
     echo -e "  ${DIM}  You provide your own decrypted game dumps; no game data/firmware is included${RESET}"
+    echo ""
+    local KYTY_SRC_REPO
+    kyty_pick_source
     echo ""
 
     if modinfo amdgpu 2>/dev/null | grep -q bc250_gfx_queues; then
@@ -7874,7 +7897,7 @@ install_kyty() {
     kyty_legacy_cleanup
 
     local meta tag app_url sha_url img
-    if meta=$(curl -fsSL "https://api.github.com/repos/${KYTY_REPO}/releases/latest" 2>/dev/null); then
+    if meta=$(curl -fsSL "https://api.github.com/repos/${KYTY_SRC_REPO}/releases/latest" 2>/dev/null); then
         read -r tag app_url sha_url < <(python3 -c '
 import json,sys
 r=json.load(sys.stdin); a={x["name"]:x["browser_download_url"] for x in r["assets"]}
@@ -7882,11 +7905,11 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
     else
         # API refused (403 = 60 req/h anonymous rate limit): the web redirect
         # of /releases/latest names the tag without using the API.
-        tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${KYTY_REPO}/releases/latest" 2>/dev/null)
+        tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${KYTY_SRC_REPO}/releases/latest" 2>/dev/null)
         tag=${tag##*/tag/}
         [[ -n "$tag" && "$tag" != http* ]] || {
-            fail_with_log "Could not query the KytyPS5-Native releases (GitHub unreachable or rate-limited — try again in an hour)." "KytyPS5"; return 1; }
-        app_url="https://github.com/${KYTY_REPO}/releases/download/${tag}/${KYTY_ASSET}"
+            fail_with_log "Could not query the KytyPS5-Native releases of ${KYTY_SRC_REPO} (no release published yet, GitHub unreachable or rate-limited — try again in an hour)." "KytyPS5"; return 1; }
+        app_url="https://github.com/${KYTY_SRC_REPO}/releases/download/${tag}/${KYTY_ASSET}"
         sha_url="${app_url}.sha256"
         print_info "GitHub API rate-limited — using the release page (${tag})."
     fi
@@ -7897,7 +7920,7 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
         fail_with_log "Could not create ${KYTY_DIR}." "KytyPS5"; return 1; }
     # /home is shared by both A/B slots: after a slot switch the AppImage is
     # already current and only the per-slot parts (GRUB params, helper) are missing.
-    if [[ -x "$img" && "$(cat "$KYTY_DIR/RELEASE" 2>/dev/null)" == "$tag" ]]; then
+    if [[ -x "$img" && "$(cat "$KYTY_DIR/RELEASE" 2>/dev/null)" == "$tag" && "$(kyty_source)" == "$KYTY_SRC_REPO" ]]; then
         print_success "AppImage ${tag} already installed — skipping download."
     else
         print_info "Downloading ${tag} (~320 MB)..."
@@ -7913,6 +7936,7 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
         fi
         mv -f "$img.part" "$img"; chmod +x "$img"; chown "$REAL_USER:$REAL_USER" "$img"
         echo "$tag" > "$KYTY_DIR/RELEASE"; chown "$REAL_USER:$REAL_USER" "$KYTY_DIR/RELEASE"
+        echo "$KYTY_SRC_REPO" > "$KYTY_DIR/SOURCE"; chown "$REAL_USER:$REAL_USER" "$KYTY_DIR/SOURCE"
     fi
 
     echo ""
@@ -7935,6 +7959,10 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
     if confirm "Run ksoftirqd above the game's real-time threads (fewer live VM flush timeouts / exit 65/70)?"; then
         kyty_softirq_apply && print_success "ksoftirqd: $(kyty_softirq_state) (bc250-ksoftirqd-rt.service)." || \
             print_error "bc250-ksoftirqd-rt.service failed — check: journalctl -u bc250-ksoftirqd-rt"
+    fi
+    if confirm "Keep memory compaction off the game's locked pages (no GPU stall when a migration evicts its queues)?"; then
+        kyty_compact_apply && print_success "vm.compact_unevictable_allowed = $(kyty_compact_state) (${KYTY_COMPACT_CONF##*/})." || \
+            print_error "Could not set vm.compact_unevictable_allowed — check ${KYTY_COMPACT_CONF}"
     fi
 
     print_success "KytyPS5-Native ${tag} installed. REBOOT (kernel params + render group)."
@@ -7994,6 +8022,29 @@ kyty_softirq_revert() {
     rm -f "$KYTY_SOFTIRQ_UNIT"
     systemctl daemon-reload
 }
+
+# MastaG bc250-fixes (88c3f93): Kyty locks the guest ranges the GPU reads through
+# userptr buffers. Compaction migrates locked pages too unless
+# vm.compact_unevictable_allowed is 0, and a migration evicts the title's KFD queues
+# while a gfx job waits on them (a GPU stall with no fault). 0 = locked pages stay put.
+kyty_compact_installed() { [[ -f "$KYTY_COMPACT_CONF" ]]; }
+
+kyty_compact_apply() {
+    cat > "$KYTY_COMPACT_CONF" <<'EOF'
+# Written by the BC-250 toolkit (KytyPS5-Native): compaction leaves mlocked pages
+# alone, so the game's GPU-mapped memory is never migrated under its KFD queues.
+vm.compact_unevictable_allowed = 0
+EOF
+    sysctl -q -p "$KYTY_COMPACT_CONF"
+}
+
+kyty_compact_revert() {
+    [[ -f "$KYTY_COMPACT_CONF" ]] || return 0
+    rm -f "$KYTY_COMPACT_CONF"
+    sysctl -q -w vm.compact_unevictable_allowed=1 || true
+}
+
+kyty_compact_state() { cat /proc/sys/vm/compact_unevictable_allowed 2>/dev/null || echo "?"; }
 
 kyty_softirq_state() {
     local c; c=$(ps -o cls=,rtprio= -C ksoftirqd/0 2>/dev/null | awk '{print $1, $2; exit}')
@@ -8087,16 +8138,17 @@ run_kyty_status() {
     print_step "KYTY" "KytyPS5-Native status"
     local img; img=$(kyty_appimage)
     [[ -n "$img" ]] || { print_info "No AppImage in ${KYTY_DIR}."; return 0; }
-    echo "  Release: $(cat "$KYTY_DIR/RELEASE" 2>/dev/null || echo unknown)"
+    echo "  Release: $(cat "$KYTY_DIR/RELEASE" 2>/dev/null || echo unknown) ($(kyty_source))"
     echo "  Cmdline: $(grep -oE 'ttm\.pages_limit=[0-9]+|amdgpu\.(sched_policy|vm_update_mode|cwsr_enable)=-?[0-9]+' /proc/cmdline | tr '\n' ' ')"
     echo "  ksoftirqd: $(kyty_softirq_state)$(kyty_softirq_installed && echo " (bc250-ksoftirqd-rt.service)")"
+    echo "  Compaction of locked pages: $(kyty_compact_state)$(kyty_compact_installed && echo " (${KYTY_COMPACT_CONF##*/})")"
     echo ""
     runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$REAL_USER")/bus" "$img" --doctor || true
 }
 
 revert_kyty() {
     print_step "KYTY" "Revert KytyPS5-Native"
-    confirm "Removes the GPU helper, the zswap tweak, the ksoftirqd service, the kernel parameters and the AppImage (saves are kept). Proceed?" || return 0
+    confirm "Removes the GPU helper, the zswap tweak, the ksoftirqd service, the compaction sysctl, the kernel parameters and the AppImage (saves are kept). Proceed?" || return 0
     local img; img=$(kyty_appimage)
     if [[ -n "$img" ]]; then
         kyty_root "$img" --remove-helper || print_error "Upstream --remove-helper reported errors."
@@ -8108,6 +8160,7 @@ revert_kyty() {
     fi
     kyty_cmdline_revert || print_error "Could not restore GRUB — check ${GRUB_DEFAULT}.bak-kyty"
     kyty_softirq_revert
+    kyty_compact_revert
     kyty_legacy_cleanup
     rm -f "$REAL_HOME/.local/share/applications/kytyps5-native-appimage.desktop" \
           "$REAL_HOME/.local/share/icons/hicolor/scalable/apps/kytyps5-native-appimage.svg"
@@ -8350,7 +8403,7 @@ run_emulators_menu() {
         print_section "Emulators"
         echo -e "  ${DIM}BC-250-tuned emulators + the generic EmuDeck suite. Games/firmware are never included.${RESET}"
         echo ""
-        print_item "1" "KytyPS5-Native"             "PS5 emulator (MastaG bc250 nightly) — status: $(kyty_installed && echo installed || echo "not installed")"
+        print_item "1" "KytyPS5-Native"             "PS5 emulator (MastaG nightly or ${KYTY_FORK_REPO%%/*} fork) — status: $(kyty_installed && echo "installed, $(kyty_source)" || echo "not installed")"
         print_item "2" "Sync PS5 games to Steam"     "~/Games/PS5 or a folder you choose → Steam shortcuts with artwork"
         print_item "3" "KytyPS5 Status"              "Release, kernel params, upstream --doctor"
         print_item "4" "Revert KytyPS5"              "Remove helper + kernel params + AppImage (keeps saves)"

@@ -195,3 +195,25 @@ global OOM (~12 GB GTT) — not addressed by these.
 
 ## GTA VI PS5 settings defaults (2026-12-08)
 See .devin/specs/gta6-live-settings/spec.md "PS5 defaults". Key: PS5 quality enums go to 4 (volumetrics, water); lodScale/grassLod/texLod 1; smallCull 1; HD vehicles 1; tex upgrades 5.
+
+## Sleep (S3) with a game running — not viable (found 2026-12-10)
+The CPU TSC restarts from 0 on every S3 on the BC-250 (TSC ~285 s vs MONOTONIC 874 s after a
+wake). Kyty hands the guest the raw TSC (locked 32:1 to the GPU clock, which also resets), so
+after a wake the title sees time jump back by minutes; its watchdog then self-kills (guest
+writes [0] after a fatal-handler call, exit=65) ~30 s later. lodhw's resume re-apply of the
+PS5 registers works but cannot help: the fix would need an offset on every guest RDTSC AND on
+the shader-side s_memrealtime, which cannot be offset. The in-game Sleep menu item was dropped.
+
+## Building Kyty (fork) — ALWAYS the `kyty-build` container (user rule, 2026-12-10)
+- Every Kyty build runs in the existing podman container **`kyty-build`** (Ubuntu 24.04,
+  `~/src` mounted at `/src`; clang 18, Qt 6.10.3 in `/opt/Qt`, wine64-tools for the HLX
+  helper). Never create another container, and never build on GitHub.
+- Script: `~/src/KytyPS5-Native/toolkit-release.sh` (in the fork, branch `bc250-toolkit`):
+  `all` (build + hlx + appimage) → `test-install` (into `~/Applications/kytyps5-native`, the
+  previous AppImage is backed up) → the user tests on the board → `publish` (gh release
+  `bc250-toolkit-<date>-<sha>` on rpf16rj/KytyPS5-Native with RELEASE-NOTES-toolkit.md;
+  refuses -dirty builds and unpushed commits). Output: `_Build-release/`.
+- The fork's `.github/workflows/build.yml` is MastaG's original: it runs nothing for
+  `bc250-toolkit`, so pushing there never builds on GitHub. Do not re-add fork CI.
+- The toolkit's "install from the fork" downloads that release's
+  `KytyPS5-Native-x86_64.AppImage` (+ `.sha256`) from releases/latest.
