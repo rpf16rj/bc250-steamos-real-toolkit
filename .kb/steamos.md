@@ -140,3 +140,10 @@ Two ways to set amdgpu module params:
   podman Arch container with the host's pacman.conf (minus DBPath), mirrorlist and
   /etc/pacman.d/gnupg/{pubring,trustdb}.gpg, then `pacman -Syuu` (downgrades to SteamOS's
   versions). See bc250-hdr10plus/build-gamescope.sh.
+
+## bc250-game-tune (2026-12-10, spec system-game-tune)
+- Replaces bc250-kyty-tune. "A game runs" = `pgrep -f 'reaper SteamLaunch'` (Steam wraps every
+  game and non-Steam shortcut in `reaper SteamLaunch AppId=<id>`, alive exactly as long as the
+  game) or a name in the conf's `GAMES=`. Kyty levers (shmem THP, IRQ 13-15, huge_fault) only
+  while `kyty_emulator` runs, saved/restored separately (`/run/bc250-game-tune/saved-kyty`).
+- Restoring a sysfs choice file writes the bracketed active word (e.g. `madvise`), not the list.

@@ -7,6 +7,28 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
+## Não lançado
+
+- **Game Tune para todos os jogos** (Extras → T): o `bc250-kyty-tune` vira `bc250-game-tune` e
+  vale para tudo que a Steam inicia (jogos da Steam e atalhos não-Steam), mais uma lista de
+  processos para jogos abertos fora da Steam. Enquanto um jogo roda: governor da CPU em
+  performance, swappiness 10, junção de páginas grandes mais rápida e compactação proativa da
+  memória; com o KytyPS5-Native também páginas de 2 MiB para a memória dele e a interrupção da
+  GPU nas CPUs 13-15. Tudo volta aos valores anteriores quando o último jogo fecha. A instalação
+  substitui o serviço que era só do Kyty e mantém as configurações dele
+  (`/etc/bc250-game-tune.conf`); entra no Revert All, no Verify e nos serviços que o BC-250
+  Sleep reinicia ao acordar.
+
+- **Game Tune contra o exit 70 do KytyPS5-Native**: a instalação também sobe o limite de memória
+  travada (8 MiB → 12 GiB, após reiniciar) para o Kyty travar as páginas que a GPU lê da memória
+  do jogo (uma página movida pelo kernel para as filas da GPU do Kyty). Com o Kyty rodando: sem
+  compactação proativa nem khugepaged acelerado, workqueues do kernel e sem C-states profundos nas
+  CPUs 13-15 (`NO_MIGRATE`, `WQ_PIN`, `CSTATE` no conf).
+- **amdgpu 0021/0022** (7.2.7, originais do toolkit): mapeamentos de CPU dos buffers da GPU começam
+  em endereços alinhados a 2 MiB, e o fault de 2 MiB espera um buffer ocupado em vez de cair para
+  4 KiB. Mais buffers dos jogos ganham páginas de 2 MiB com o `bc250_huge_fault`.
+  `amdgpu.bc250_thp_align=0` / `bc250_huge_wait=0` desligam.
+
 ## v1.15.0 — 2026-12-10
 
 **HDR10+ no Modo Jogo, sleep S3 de verdade, a barra de LED no WLED e o KytyPS5-Native pelo fork do toolkit:**

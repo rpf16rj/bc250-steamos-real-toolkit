@@ -1,0 +1,257 @@
+#!/bin/bash
+# bc250-game-tune: kernel/memory/CPU settings applied only while a game runs and restored when the
+# last one exits. Installed by the BC-250 toolkit (Extras → T). Specs: .devin/specs/system-game-tune,
+# .devin/specs/kyty-perf-tune.
+#   bc250-game-tune watch     (the service: apply when a game starts, restore when it exits)
+#   bc250-game-tune apply|restore|status
+#   sudo bc250-game-tune install|remove   (the toolkit runs these with its own copy)
+#
+# A game = a process Steam started it under ("reaper SteamLaunch AppId=...": Steam games and
+# non-Steam shortcuts alike), or one of the process names in GAMES= (games started outside Steam).
+# Generic levers apply to every game; the Kyty levers are added while kyty_emulator runs.
+set -u
+
+CONF=/etc/bc250-game-tune.conf
+STATE=/run/bc250-game-tune
+SAVED=$STATE/saved          # generic levers
+SAVED_K=$STATE/saved-kyty   # KytyPS5-Native levers
+BIN=/etc/bc250/bc250-game-tune
+UNIT=/etc/systemd/system/bc250-game-tune.service
+# The Kyty-only predecessor (toolkit v1.15.0): replaced on install, its settings carried over.
+OLD_CONF=/etc/bc250-kyty-tune.conf
+OLD_BIN=/etc/bc250/bc250-kyty-tune
+OLD_UNIT=/etc/systemd/system/bc250-kyty-tune.service
+# Memlock limit for the Steam session (system and user managers): KytyPS5-Native locks the pages the GPU reads
+# straight from guest memory (userptr). SteamOS's hard limit is 8 MiB, so the rest stays movable, and a moved page
+# stops Kyty's KFD queues until amdgpu's ring timeout (exit 70). The soft limit stays 8 MiB for everything else;
+# Kyty raises its own up to the hard one. Takes effect at the next login.
+MEMLOCK_DROPINS=(/etc/systemd/system.conf.d/bc250-memlock.conf /etc/systemd/user.conf.d/bc250-memlock.conf)
+MEMLOCK_LIMIT=8M:12G
+KYTY_CPUS=13-15     # the CPUs Kyty keeps for itself (the title runs on 0-12)
+KYTY_CPUMASK=e000
+THP=/sys/kernel/mm/transparent_hugepage
+AMDGPU=/sys/module/amdgpu/parameters
+
+load_conf() {
+    SWAPPINESS=1 THP_DEFRAG=1 CPU_GOV=1 COMPACT=1 THP_SHMEM=1 IRQ_PIN=1 GPU_HUGE_FAULT=0
+    NO_MIGRATE=1 WQ_PIN=1 CSTATE=1
+    GAMES="kyty_emulator"
+    # shellcheck source=/dev/null
+    [[ -r $CONF ]] && . "$CONF"
+}
+load_conf
+
+log() { echo "bc250-game-tune: $*"; }
+
+# set_val <saved-file> <file> <value>: save the file's current value once, then write the new one.
+set_val() {
+    local saved=$1 f=$2 v=$3 cur
+    [[ -w $f ]] || { log "skip $f (not writable)"; return 0; }
+    cur=$(<"$f")
+    # sysfs choice lists show the active one as [x]
+    [[ $cur == *\[*\]* ]] && cur=${cur#*\[} && cur=${cur%%\]*}
+    grep -q "^$f " "$saved" 2>/dev/null || printf '%s %s\n' "$f" "$cur" >> "$saved"
+    echo "$v" > "$f" 2>/dev/null || log "failed: $f = $v"
+}
+
+amdgpu_irqs() { grep -E '^ *[0-9]+:.* amdgpu$' /proc/interrupts | cut -d: -f1 | tr -d ' '; }
+
+game_running() {
+    pgrep -f 'reaper SteamLaunch' >/dev/null && return 0
+    local g
+    for g in $GAMES; do pgrep -x "$g" >/dev/null && return 0; done
+    return 1
+}
+
+kyty_running() { pgrep -x kyty_emulator >/dev/null; }
+
+lever_list() { awk '{print $1}' "$1" | xargs -n1 basename | sort -u | tr '\n' ' '; }
+
+apply_generic() {
+    load_conf   # re-read at every game start, so edits apply without restarting the service
+    mkdir -p "$STATE"
+    [[ -s $SAVED ]] && return 0
+    : > "$SAVED"
+    (( SWAPPINESS )) && set_val "$SAVED" /proc/sys/vm/swappiness 10
+    if (( THP_DEFRAG )); then
+        set_val "$SAVED" $THP/defrag defer+madvise
+        set_val "$SAVED" $THP/khugepaged/pages_to_scan 16384
+        set_val "$SAVED" $THP/khugepaged/scan_sleep_millisecs 1000
+    fi
+    if (( CPU_GOV )); then
+        local g
+        for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do set_val "$SAVED" "$g" performance; done
+    fi
+    if (( COMPACT )); then
+        # more free 2 MiB blocks for the GPU driver's pool and the game's huge pages
+        set_val "$SAVED" /proc/sys/vm/compaction_proactiveness 60
+        echo 1 > /proc/sys/vm/compact_memory 2>/dev/null
+    fi
+    log "game: applied $(lever_list "$SAVED")"
+}
+
+apply_kyty() {
+    load_conf
+    mkdir -p "$STATE"
+    [[ -s $SAVED_K ]] && return 0
+    : > "$SAVED_K"
+    # 2 MiB pages for Kyty's memfd guest memory
+    (( THP_SHMEM )) && set_val "$SAVED_K" $THP/shmem_enabled within_size
+    if (( IRQ_PIN )); then
+        # CPUs 13-15 are the ones Kyty keeps for itself (the title runs on 0-12)
+        local i
+        for i in $(amdgpu_irqs); do set_val "$SAVED_K" /proc/irq/$i/smp_affinity_list $KYTY_CPUS; done
+    fi
+    if (( NO_MIGRATE )); then
+        # Kyty's userptr pages must not move (see MEMLOCK_DROPINS): no proactive compaction or fast khugepaged
+        # while it runs. The one-off compaction at game start (before Kyty registers them) stays.
+        set_val "$SAVED_K" /proc/sys/vm/compaction_proactiveness 0
+        set_val "$SAVED_K" $THP/khugepaged/pages_to_scan 4096
+        set_val "$SAVED_K" $THP/khugepaged/scan_sleep_millisecs 10000
+    fi
+    # unbound kernel work (drm_sched submit, KFD queue restore) on Kyty's CPUs, not starved by the title's
+    # SCHED_FIFO threads on 0-12
+    (( WQ_PIN )) && set_val "$SAVED_K" /sys/devices/virtual/workqueue/cpumask $KYTY_CPUMASK
+    if (( CSTATE )); then
+        # C2/C3 wake in 350/400 us: off on the CPUs that take the amdgpu interrupt and run Kyty's submit thread
+        local c st
+        for c in $(seq ${KYTY_CPUS%-*} ${KYTY_CPUS#*-}); do
+            for st in /sys/devices/system/cpu/cpu$c/cpuidle/state{2,3}; do
+                [[ -e $st/disable ]] && set_val "$SAVED_K" $st/disable 1
+            done
+        done
+    fi
+    (( GPU_HUGE_FAULT )) && set_val "$SAVED_K" $AMDGPU/bc250_huge_fault Y
+    [[ -s $SAVED_K ]] && log "kyty: applied $(lever_list "$SAVED_K")"
+    # nothing to save still marks the Kyty part as done for this run
+    [[ -s $SAVED_K ]] || echo "- -" > "$SAVED_K"
+}
+
+restore_file() {
+    local saved=$1 f v
+    [[ -s $saved ]] || return 0
+    while read -r f v; do
+        [[ $f == - ]] && continue
+        echo "$v" > "$f" 2>/dev/null || log "restore failed: $f"
+    done < "$saved"
+    rm -f "$saved"
+}
+
+apply() { apply_generic; kyty_running && apply_kyty; return 0; }
+
+restore() {
+    local any=0
+    [[ -s $SAVED_K || -s $SAVED ]] && any=1
+    restore_file "$SAVED_K"
+    restore_file "$SAVED"
+    (( any )) && log "restored"
+    return 0
+}
+
+watch() {
+    trap 'restore; exit 0' TERM INT
+    restore   # leftovers of a crash
+    while :; do
+        if game_running; then
+            [[ -s $SAVED ]] || apply_generic
+            if kyty_running; then [[ -s $SAVED_K ]] || apply_kyty
+            elif [[ -s $SAVED_K ]]; then restore_file "$SAVED_K"; log "kyty: restored"
+            fi
+        elif [[ -s $SAVED || -s $SAVED_K ]]; then
+            restore
+        fi
+        sleep 2 & wait $!
+    done
+}
+
+rd() { cat "$1" 2>/dev/null || echo "?"; }
+
+status() {
+    echo "conf ($CONF): SWAPPINESS=$SWAPPINESS THP_DEFRAG=$THP_DEFRAG CPU_GOV=$CPU_GOV COMPACT=$COMPACT"
+    echo "  Kyty: THP_SHMEM=$THP_SHMEM IRQ_PIN=$IRQ_PIN GPU_HUGE_FAULT=$GPU_HUGE_FAULT NO_MIGRATE=$NO_MIGRATE WQ_PIN=$WQ_PIN CSTATE=$CSTATE; GAMES=\"$GAMES\""
+    echo "memlock: drop-in $([[ -e ${MEMLOCK_DROPINS[0]} ]] && echo yes || echo no), this session's hard limit $(ulimit -Hl) KiB"
+    echo "workqueue cpumask=$(rd /sys/devices/virtual/workqueue/cpumask) cpu13 C2/C3 disable=$(rd /sys/devices/system/cpu/cpu13/cpuidle/state2/disable)/$(rd /sys/devices/system/cpu/cpu13/cpuidle/state3/disable)"
+    echo "game running: $(game_running && echo yes || echo no); applied: $([[ -s $SAVED ]] && echo yes || echo no)"
+    echo "kyty running: $(kyty_running && echo yes || echo no); applied: $([[ -s $SAVED_K ]] && echo yes || echo no)"
+    echo "swappiness=$(rd /proc/sys/vm/swappiness) shmem=$(rd $THP/shmem_enabled) defrag=$(rd $THP/defrag)"
+    echo "khugepaged pages=$(rd $THP/khugepaged/pages_to_scan) sleep=$(rd $THP/khugepaged/scan_sleep_millisecs)"
+    echo "compaction_proactiveness=$(rd /proc/sys/vm/compaction_proactiveness)"
+    echo "governor=$(rd /sys/devices/system/cpu/cpufreq/policy0/scaling_governor)"
+    local i; for i in $(amdgpu_irqs); do echo "amdgpu irq $i -> $(rd /proc/irq/$i/smp_affinity_list)"; done
+    [[ -r $AMDGPU/bc250_huge_fault ]] &&
+        echo "huge_fault=$(rd $AMDGPU/bc250_huge_fault) hits=$(rd $AMDGPU/bc250_huge_fault_hits) misses=$(rd $AMDGPU/bc250_huge_fault_misses)"
+    grep -E '^(AnonHugePages|ShmemHugePages|ShmemPmdMapped|SwapCached):' /proc/meminfo
+}
+
+# write_conf: the conf with the current values (defaults, an existing conf, or the old Kyty one's).
+write_conf() {
+    cat > "$CONF" <<EOF
+# bc250-game-tune: 1 = on while a game runs, 0 = off. Changes apply at the next game start.
+# Every game (anything Steam starts, plus the GAMES list):
+SWAPPINESS=$SWAPPINESS     # vm.swappiness 10: keep the game's memory in RAM, drop page cache first
+THP_DEFRAG=$THP_DEFRAG     # background compaction + faster khugepaged for anonymous huge pages
+CPU_GOV=$CPU_GOV        # CPU governor performance (schedutil again when the game exits)
+COMPACT=$COMPACT        # compact memory at game start + proactiveness 60 (more 2 MiB blocks)
+# Only while KytyPS5-Native (kyty_emulator) runs:
+THP_SHMEM=$THP_SHMEM      # 2 MiB pages for Kyty's memfd guest memory (shmem_enabled=within_size)
+IRQ_PIN=$IRQ_PIN        # amdgpu interrupt on CPUs 13-15 (Kyty's own, away from the title's 0-12)
+GPU_HUGE_FAULT=$GPU_HUGE_FAULT # amdgpu bc250_huge_fault (experimental): 2 MiB CPU mappings of GPU blocks
+NO_MIGRATE=$NO_MIGRATE     # no proactive compaction / fast khugepaged (moved userptr pages stall Kyty: exit 70)
+WQ_PIN=$WQ_PIN         # unbound kernel workqueues on CPUs 13-15 (GPU submit/restore work not starved)
+CSTATE=$CSTATE         # CPU C2/C3 off on CPUs 13-15 (faster fence wake-ups)
+# Games started outside Steam, by process name (space-separated):
+GAMES="$GAMES"
+EOF
+}
+
+install() {
+    [[ $EUID -eq 0 ]] || { echo "run with sudo"; exit 1; }
+    mkdir -p /etc/bc250
+    if [[ -e $OLD_UNIT || -e $OLD_BIN ]]; then
+        systemctl disable --now bc250-kyty-tune.service 2>/dev/null   # its ExecStopPost restores the values
+        rm -f "$OLD_UNIT" "$OLD_BIN"
+        log "replaced bc250-kyty-tune"
+    fi
+    # shellcheck source=/dev/null
+    [[ ! -e $CONF && -r $OLD_CONF ]] && . "$OLD_CONF" && log "settings carried over from $OLD_CONF"
+    write_conf   # the current values (load_conf read an existing conf) plus any lever added since
+    rm -f "$OLD_CONF"
+    local d
+    for d in "${MEMLOCK_DROPINS[@]}"; do
+        mkdir -p "${d%/*}"
+        printf '# bc250-game-tune: KytyPS5-Native locks its GPU-read pages (moved pages stall its queues)\n[Manager]\nDefaultLimitMEMLOCK=%s\n' "$MEMLOCK_LIMIT" > "$d"
+    done
+    [[ $0 -ef $BIN ]] || cp "$0" "$BIN"
+    chmod 755 "$BIN"
+    cat > "$UNIT" <<EOF
+[Unit]
+Description=BC-250 kernel/memory/CPU tuning while a game runs (restored on exit)
+
+[Service]
+Type=simple
+ExecStart=$BIN watch
+ExecStopPost=$BIN restore
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable bc250-game-tune.service >/dev/null 2>&1
+    systemctl restart bc250-game-tune.service   # an update runs the new script
+    log "installed ($CONF); memlock limit $MEMLOCK_LIMIT after the next reboot"
+}
+
+remove() {
+    [[ $EUID -eq 0 ]] || { echo "run with sudo"; exit 1; }
+    systemctl disable --now bc250-game-tune.service 2>/dev/null
+    rm -f "$UNIT" "$BIN" "${MEMLOCK_DROPINS[@]}"
+    systemctl daemon-reload
+    log "removed (kept $CONF)"
+}
+
+case ${1:-status} in
+    watch) watch ;; apply) apply ;; restore) restore ;; status) status ;;
+    install) install ;; remove) remove ;;
+    *) echo "usage: $0 watch|apply|restore|status|install|remove"; exit 2 ;;
+esac

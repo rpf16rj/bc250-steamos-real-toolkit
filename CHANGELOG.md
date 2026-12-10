@@ -7,6 +7,27 @@ before the toolkit adopted numbered releases.
 
 🇧🇷 Prefere português? Leia o [CHANGELOG.pt-br.md](./CHANGELOG.pt-br.md).
 
+## Unreleased
+
+- **Game Tune for every game** (Extras → T): `bc250-kyty-tune` becomes `bc250-game-tune` and
+  works for anything Steam starts (Steam games and non-Steam shortcuts) plus a process list for
+  games started outside Steam. While a game runs: CPU governor performance, swappiness 10,
+  faster huge-page collapse and proactive memory compaction; with KytyPS5-Native also 2 MiB
+  pages for its guest memory and the GPU interrupt on CPUs 13-15. Everything returns to the
+  previous values when the last game exits. Installing it replaces the Kyty-only service and
+  keeps its settings (`/etc/bc250-game-tune.conf`); it is part of Revert All, Verify and the
+  services BC-250 Sleep restarts after a wake.
+
+- **Game Tune vs KytyPS5-Native exit 70**: installing it also raises the memlock hard limit
+  (8 MiB → 12 GiB, after a reboot) so Kyty can lock the pages the GPU reads from guest memory
+  (a page the kernel moves stops Kyty's GPU queues). While Kyty runs: no proactive compaction or
+  fast khugepaged, kernel workqueues and no deep C-states on CPUs 13-15 (`NO_MIGRATE`, `WQ_PIN`,
+  `CSTATE` in the conf).
+- **amdgpu 0021/0022** (7.2.7, toolkit originals): GPU buffer CPU mappings start at 2 MiB-congruent
+  addresses, and the 2 MiB CPU fault waits for a busy buffer instead of falling back to 4 KiB.
+  More of a game's buffers get 2 MiB pages with `bc250_huge_fault`. `amdgpu.bc250_thp_align=0` /
+  `bc250_huge_wait=0` turn them off.
+
 ## v1.15.0 — 2026-12-10
 
 **HDR10+ in Game Mode, real S3 sleep, the LED bar on WLED, and KytyPS5-Native from the toolkit's fork:**
