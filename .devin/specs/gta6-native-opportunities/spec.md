@@ -84,6 +84,28 @@ keep frame gen off for GTA VI; A/B tests for exit 70 H1: `KYTY_NATIVE_GPU_ACB_AH
 Still open: a watchdog "rescue" mode in Kyty (release a stuck EQUAL label instead of exit 70);
 profiling MapView (~0.2 ms per call, ~10% of a streaming thread).
 
+### Round 3 — CPU latency, not CPU throughput (2026-12-10)
+
+- [upstream-claim, superkeka#55] Job workers are on CPU only 50-60% of the time and blocked the rest
+  (queue runs dry, KernelWaitEventFlag); IPC 0.30, 40% LLC miss. A real PS5 is ~25% faster with the
+  same CPU, clock and GDDR6: the gap is latency on the job graph's critical path.
+- [measured] cpu0 since boot: C2 1.53M entries (avg 818 us), C3 2.25M (avg 494 us), C1 avg 107 us.
+  The workers' idle gaps are deep sleeps; each critical-path wake pays the CC6 exit (ACPI 350/400 us).
+  Model: ~600 deep entries/s per CPU x 13 CPUs; if 10% sit on the critical path, ~1-3 ms/frame.
+- [measured] The CPU has AMD PQoS: `cat_l3 cdp_l3 cqm_llc cqm_occup_llc mba`, resctrl in the kernel.
+  No one in MastaG's or the community's repos uses it (searched).
+- [inferred] CCX1 (CPUs 8-15, 4 MiB L3) holds 5 title workers and Kyty's helpers (13-15: zstd
+  decompression at hundreds of MB/s, file reads, audio, PM4). Every streamed MB evicts title data.
+
+| # | Where | What | Off switch |
+|---|---|---|---|
+| 11 | game tune (Kyty) | C2/C3 off on every CPU while Kyty runs | `CSTATE_ALL=0` |
+| 12 | game tune (Kyty) | resctrl group for Kyty's threads pinned to 13-15, 4 of 16 L3 ways per CCX; title keeps all ways; `status` shows the group's LLC occupancy (CQM) | `L3_CAT=0` / `L3_HELPER_WAYS` |
+
+Test: same route, A/B `CSTATE_ALL` and `L3_CAT` one at a time (in-game FPS counter patch, or
+`KYTY_LOG_FLIPS`); watch CPU temperature with CSTATE_ALL. If L3_CAT helps, next: 2-way limit, and
+a second group for gamescope/Steam on CCX0.
+
 ## Tasks
 
 - [x] 1–4 implemented and committed locally.

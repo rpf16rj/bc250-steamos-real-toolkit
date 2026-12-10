@@ -21,8 +21,10 @@ before the toolkit adopted numbered releases.
 - **Game Tune vs KytyPS5-Native exit 70**: installing it also raises the memlock hard limit
   (8 MiB → 12 GiB, after a reboot) so Kyty can lock the pages the GPU reads from guest memory
   (a page the kernel moves stops Kyty's GPU queues). While Kyty runs: no proactive compaction or
-  fast khugepaged, kernel workqueues and no deep C-states on CPUs 13-15 (`NO_MIGRATE`, `WQ_PIN`,
-  `CSTATE` in the conf).
+  fast khugepaged, kernel workqueues on CPUs 13-15, no deep C-states on any CPU, and Kyty's own
+  threads (decompression, file reads, audio) limited to 4 of the 16 L3 ways through the CPU's
+  cache allocation (resctrl), so they stop evicting the game's data (`NO_MIGRATE`, `WQ_PIN`,
+  `CSTATE`/`CSTATE_ALL`, `L3_CAT` in the conf).
 - **amdgpu 0021/0022** (7.2.7, toolkit originals): GPU buffer CPU mappings start at 2 MiB-congruent
   addresses, and the 2 MiB CPU fault waits for a busy buffer instead of falling back to 4 KiB.
   More of a game's buffers get 2 MiB pages with `bc250_huge_fault`. `amdgpu.bc250_thp_align=0` /

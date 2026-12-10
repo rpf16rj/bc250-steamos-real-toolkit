@@ -34,12 +34,14 @@ MEMLOCK_OLD_DROPIN=/etc/systemd/system.conf.d/bc250-memlock.conf   # first attem
 MEMLOCK_LIMIT=8M:12G
 KYTY_CPUS=13-15     # the CPUs Kyty keeps for itself (the title runs on 0-12)
 KYTY_CPUMASK=e000
+RESCTRL=/sys/fs/resctrl
+L3_GROUP=$RESCTRL/bc250-kyty-helpers
 THP=/sys/kernel/mm/transparent_hugepage
 AMDGPU=/sys/module/amdgpu/parameters
 
 load_conf() {
     SWAPPINESS=1 THP_DEFRAG=1 CPU_GOV=1 COMPACT=1 THP_SHMEM=1 IRQ_PIN=1 GPU_HUGE_FAULT=0
-    NO_MIGRATE=1 WQ_PIN=1 CSTATE=1
+    NO_MIGRATE=1 WQ_PIN=1 CSTATE=1 CSTATE_ALL=1 L3_CAT=1 L3_HELPER_WAYS=4
     GAMES="kyty_emulator"
     # shellcheck source=/dev/null
     [[ -r $CONF ]] && . "$CONF"
@@ -117,19 +119,67 @@ apply_kyty() {
     # unbound kernel work (drm_sched submit, KFD queue restore) on Kyty's CPUs, not starved by the title's
     # SCHED_FIFO threads on 0-12
     (( WQ_PIN )) && set_val "$SAVED_K" /sys/devices/virtual/workqueue/cpumask $KYTY_CPUMASK
-    if (( CSTATE )); then
-        # C2/C3 wake in 350/400 us: off on the CPUs that take the amdgpu interrupt and run Kyty's submit thread
-        local c st
-        for c in $(seq ${KYTY_CPUS%-*} ${KYTY_CPUS#*-}); do
+    if (( CSTATE || CSTATE_ALL )); then
+        # C2/C3 wake in 350/400 us (ACPI). CSTATE: the CPUs that take the amdgpu interrupt and run Kyty's submit
+        # thread. CSTATE_ALL: every CPU. The title's job workers block 40-50% of the time between jobs (~0.5-0.8 ms
+        # per deep sleep, measured residency), and each wake on the job graph's critical path pays the exit.
+        # The CPU runs at a fixed clock here, so there is no boost budget to lose; it costs idle power and heat.
+        local c st cpus
+        if (( CSTATE_ALL )); then cpus=$(seq 0 $(( $(nproc --all) - 1 ))); else cpus=$(seq ${KYTY_CPUS%-*} ${KYTY_CPUS#*-}); fi
+        for c in $cpus; do
             for st in /sys/devices/system/cpu/cpu$c/cpuidle/state{2,3}; do
                 [[ -e $st/disable ]] && set_val "$SAVED_K" $st/disable 1
             done
         done
     fi
     (( GPU_HUGE_FAULT )) && set_val "$SAVED_K" $AMDGPU/bc250_huge_fault Y
+    (( L3_CAT )) && l3_apply
     [[ -s $SAVED_K ]] && log "kyty: applied $(lever_list "$SAVED_K")"
     # nothing to save still marks the Kyty part as done for this run
     [[ -s $SAVED_K ]] || echo "- -" > "$SAVED_K"
+}
+
+# L3 cache allocation (AMD PQoS, resctrl). The BC-250's Zen 2 has cat_l3: each CCX's 4 MiB L3 is 16 ways that a
+# group of threads can be limited to. Kyty's own threads (CPUs 13-15: archive decompression, file reads, audio,
+# PM4 translation) share CCX1's L3 with five of the title's job workers, and decompression alone writes hundreds
+# of MB/s through it. The helpers get L3_HELPER_WAYS of 16 ways; the title keeps all of them, so it only gains.
+l3_supported() { grep -qw cat_l3 /proc/cpuinfo; }
+
+l3_assign() { # moves Kyty's threads pinned to KYTY_CPUS into the group (new ones appear while it runs)
+    [[ -d $L3_GROUP ]] || return 0
+    local pid t
+    for pid in $(pgrep -x kyty_emulator); do
+        for t in /proc/$pid/task/*; do
+            [[ $(awk '/^Cpus_allowed_list/ {print $2}' "$t/status" 2>/dev/null) == "$KYTY_CPUS" ]] || continue
+            grep -qx "${t##*/}" "$L3_GROUP/tasks" 2>/dev/null || echo "${t##*/}" > "$L3_GROUP/tasks" 2>/dev/null
+        done
+    done
+}
+
+l3_apply() {
+    l3_supported || { log "skip L3_CAT (no cat_l3)"; return 0; }
+    if ! mountpoint -q "$RESCTRL"; then
+        mount -t resctrl resctrl "$RESCTRL" 2>/dev/null || { log "skip L3_CAT (resctrl mount failed)"; return 0; }
+        touch "$STATE/resctrl-mounted"
+    fi
+    local full ways mask doms
+    full=$(<"$RESCTRL/info/L3/cbm_mask")
+    ways=$(( L3_HELPER_WAYS < 1 ? 1 : L3_HELPER_WAYS ))
+    mask=$(printf '%x' $(( ((1 << ways) - 1) & 0x$full )))
+    # one entry per L3 domain (CCX), e.g. "L3:0=ffff;1=ffff" -> "L3:0=f;1=f"
+    doms=$(sed -n 's/^ *L3:\(.*\)/\1/p' "$RESCTRL/schemata" | tr ';' '\n' | cut -d= -f1 | sed "s/\$/=$mask/" | paste -sd';')
+    mkdir -p "$L3_GROUP" && echo "L3:$doms" > "$L3_GROUP/schemata" 2>/dev/null ||
+        { log "L3_CAT: schemata L3:$doms refused"; l3_restore; return 0; }
+    touch "$STATE/l3"
+    l3_assign
+    log "kyty: L3 for its own threads limited to $ways of $(( ${#full} * 4 )) ways ($doms)"
+}
+
+l3_restore() {
+    [[ -e $STATE/l3 || -d $L3_GROUP ]] || return 0
+    rmdir "$L3_GROUP" 2>/dev/null   # its threads go back to the default group (whole L3)
+    [[ -e $STATE/resctrl-mounted ]] && umount "$RESCTRL" 2>/dev/null
+    rm -f "$STATE/l3" "$STATE/resctrl-mounted"
 }
 
 restore_file() {
@@ -147,6 +197,7 @@ apply() { apply_generic; kyty_running && apply_kyty; return 0; }
 restore() {
     local any=0
     [[ -s $SAVED_K || -s $SAVED ]] && any=1
+    l3_restore
     restore_file "$SAVED_K"
     restore_file "$SAVED"
     (( any )) && log "restored"
@@ -159,8 +210,9 @@ watch() {
     while :; do
         if game_running; then
             [[ -s $SAVED ]] || apply_generic
-            if kyty_running; then [[ -s $SAVED_K ]] || apply_kyty
-            elif [[ -s $SAVED_K ]]; then restore_file "$SAVED_K"; log "kyty: restored"
+            if kyty_running; then
+                if [[ -s $SAVED_K ]]; then l3_assign; else apply_kyty; fi
+            elif [[ -s $SAVED_K ]]; then l3_restore; restore_file "$SAVED_K"; log "kyty: restored"
             fi
         elif [[ -s $SAVED || -s $SAVED_K ]]; then
             restore
@@ -173,8 +225,15 @@ rd() { cat "$1" 2>/dev/null || echo "?"; }
 
 status() {
     echo "conf ($CONF): SWAPPINESS=$SWAPPINESS THP_DEFRAG=$THP_DEFRAG CPU_GOV=$CPU_GOV COMPACT=$COMPACT"
-    echo "  Kyty: THP_SHMEM=$THP_SHMEM IRQ_PIN=$IRQ_PIN GPU_HUGE_FAULT=$GPU_HUGE_FAULT NO_MIGRATE=$NO_MIGRATE WQ_PIN=$WQ_PIN CSTATE=$CSTATE; GAMES=\"$GAMES\""
+    echo "  Kyty: THP_SHMEM=$THP_SHMEM IRQ_PIN=$IRQ_PIN GPU_HUGE_FAULT=$GPU_HUGE_FAULT NO_MIGRATE=$NO_MIGRATE WQ_PIN=$WQ_PIN CSTATE=$CSTATE CSTATE_ALL=$CSTATE_ALL L3_CAT=$L3_CAT/$L3_HELPER_WAYS; GAMES=\"$GAMES\""
     echo "memlock: drop-in $([[ -e ${MEMLOCK_DROPINS[0]} ]] && echo yes || echo no), this session's hard limit $(ulimit -Hl) KiB"
+    if [[ -d $L3_GROUP ]]; then
+        local d occ=""
+        for d in "$L3_GROUP"/mon_data/mon_L3_*; do [[ -r $d/llc_occupancy ]] && occ+=" ${d##*_}:$(( $(<"$d/llc_occupancy") >> 10 ))KiB"; done
+        echo "L3: Kyty helpers $(wc -l < "$L3_GROUP/tasks") threads, $(<"$L3_GROUP/schemata" tr -d ' '), occupancy$occ"
+    else
+        echo "L3: $(l3_supported && echo "cat_l3 yes, group not active" || echo "no cat_l3")"
+    fi
     echo "workqueue cpumask=$(rd /sys/devices/virtual/workqueue/cpumask) cpu13 C2/C3 disable=$(rd /sys/devices/system/cpu/cpu13/cpuidle/state2/disable)/$(rd /sys/devices/system/cpu/cpu13/cpuidle/state3/disable)"
     echo "game running: $(game_running && echo yes || echo no); applied: $([[ -s $SAVED ]] && echo yes || echo no)"
     echo "kyty running: $(kyty_running && echo yes || echo no); applied: $([[ -s $SAVED_K ]] && echo yes || echo no)"
@@ -204,6 +263,9 @@ GPU_HUGE_FAULT=$GPU_HUGE_FAULT # amdgpu bc250_huge_fault (experimental): 2 MiB C
 NO_MIGRATE=$NO_MIGRATE     # no proactive compaction / fast khugepaged (moved userptr pages stall Kyty: exit 70)
 WQ_PIN=$WQ_PIN         # unbound kernel workqueues on CPUs 13-15 (GPU submit/restore work not starved)
 CSTATE=$CSTATE         # CPU C2/C3 off on CPUs 13-15 (faster fence wake-ups)
+CSTATE_ALL=$CSTATE_ALL     # C2/C3 off on every CPU (faster job-worker wake-ups; more idle power/heat)
+L3_CAT=$L3_CAT         # Kyty's own threads limited to L3_HELPER_WAYS of 16 L3 ways (resctrl), the title keeps all
+L3_HELPER_WAYS=$L3_HELPER_WAYS
 # Games started outside Steam, by process name (space-separated):
 GAMES="$GAMES"
 EOF

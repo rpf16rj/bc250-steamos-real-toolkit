@@ -22,8 +22,10 @@ como histórico datado de antes da adoção de versões numeradas.
 - **Game Tune contra o exit 70 do KytyPS5-Native**: a instalação também sobe o limite de memória
   travada (8 MiB → 12 GiB, após reiniciar) para o Kyty travar as páginas que a GPU lê da memória
   do jogo (uma página movida pelo kernel para as filas da GPU do Kyty). Com o Kyty rodando: sem
-  compactação proativa nem khugepaged acelerado, workqueues do kernel e sem C-states profundos nas
-  CPUs 13-15 (`NO_MIGRATE`, `WQ_PIN`, `CSTATE` no conf).
+  compactação proativa nem khugepaged acelerado, workqueues do kernel nas CPUs 13-15, sem C-states
+  profundos em nenhuma CPU, e as threads do próprio Kyty (descompressão, leitura, áudio) limitadas a
+  4 das 16 vias do L3 pela alocação de cache da CPU (resctrl), para não expulsarem os dados do jogo
+  (`NO_MIGRATE`, `WQ_PIN`, `CSTATE`/`CSTATE_ALL`, `L3_CAT` no conf).
 - **amdgpu 0021/0022** (7.2.7, originais do toolkit): mapeamentos de CPU dos buffers da GPU começam
   em endereços alinhados a 2 MiB, e o fault de 2 MiB espera um buffer ocupado em vez de cair para
   4 KiB. Mais buffers dos jogos ganham páginas de 2 MiB com o `bc250_huge_fault`.
