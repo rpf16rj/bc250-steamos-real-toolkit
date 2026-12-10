@@ -2862,6 +2862,8 @@ install_acpi_fix() {
     fi
 
     cp -f "$ACPI_FIX_CPIO_MASTER" "$ACPI_FIX_CPIO_BOOT"
+    # A rebuilt master lacks BC-250 Sleep's S3 table: its tool adds it to boot + master.
+    sleep_acpi_readd
 
     if grep -q '^GRUB_EARLY_INITRD_LINUX_CUSTOM=' "$GRUB_DEFAULT" 2>/dev/null; then
         sed -i 's|^GRUB_EARLY_INITRD_LINUX_CUSTOM=.*|GRUB_EARLY_INITRD_LINUX_CUSTOM="acpi_override.cpio"|' "$GRUB_DEFAULT"
@@ -2937,6 +2939,13 @@ run_revert_acpi_fix() {
     if ! acpi_fix_installed; then
         print_info "ACPI fix does not appear to be installed — nothing to revert."
         return 0
+    fi
+
+    if sleep_present; then
+        print_warning "BC-250 Sleep is installed and keeps its S3 table in this ACPI override."
+        print_warning "Removing the override without it breaks S3: BC-250 Sleep is removed first."
+        revert_bc250_sleep || return 1
+        sleep_present && { print_info "ACPI fix kept."; return 0; }
     fi
 
     if ! confirm "This will remove the ACPI override and self-heal services. Proceed?"; then
@@ -5925,6 +5934,229 @@ run_cec_menu() {
     done
 }
 
+# --- BC-250 Sleep (superkeka/bc250-sleep, pinned like keyboardspecialist v0.41.0) ---
+# Steam's Sleep -> ACPI S3 (or hibernation), Power Off -> a power-off a USB gamepad
+# can undo. Upstream installs to /etc (keeps its own atomic-update keep file) and
+# rebuilds its two kernel modules after SteamOS updates by itself. Its S3 table goes
+# into /boot/acpi_override.cpio AND our ACPI master ($ACPI_FIX_CPIO_MASTER), so
+# bc250-acpi-heal keeps it; install_acpi_fix re-adds it after rebuilding the master.
+# With this toolkit's software core unlock, any power-off (S3, S4, S5) resets the
+# core mask: after a sleep the board runs 6c/12t until the next reboot.
+SLEEP_RELEASE="v1.2.3"
+SLEEP_COMMIT="809a57c906b0ce617cf142216d88050a3fdfb36c"
+SLEEP_SHA256="aa25fd7d3948fc097156490ab19443c10d69620fbb15e56110c87e57fbcbdcf9"
+SLEEP_DIR="/etc/bc250-sleep"
+SLEEP_DROPIN="/etc/systemd/system/systemd-suspend.service.d/bc250-sleep.conf"
+SLEEP_POWEROFF_DROPIN="/etc/systemd/system/systemd-poweroff.service.d/bc250-sleep.conf"
+SLEEP_BOOT_UNIT="/etc/systemd/system/bc250-sleep-boot.service"
+SLEEP_UPDATE_UNIT="/etc/systemd/system/bc250-sleep-update.service"
+SLEEP_KEEP="/etc/atomic-update.conf.d/bc250-sleep.conf"
+
+sleep_present() {
+    [[ -e "$SLEEP_DROPIN" || -e "$SLEEP_POWEROFF_DROPIN" || -e "$SLEEP_BOOT_UNIT" \
+        || -e "$SLEEP_UPDATE_UNIT" || -e "$SLEEP_KEEP" ]]
+}
+
+sleep_installed() {
+    [[ -x "$SLEEP_DIR/bc250-sleep" && -f "$SLEEP_DROPIN" && -f "$SLEEP_BOOT_UNIT" ]] \
+        && systemctl is-enabled --quiet bc250-sleep-boot.service 2>/dev/null
+}
+
+# Re-add the S3 table to the ACPI master + boot archive (after install_acpi_fix rebuilt them).
+sleep_acpi_readd() {
+    sleep_installed || return 0
+    [[ -x "$SLEEP_DIR/bc250-update" ]] || return 0
+    print_info "BC-250 Sleep installed: putting its S3 table back into the ACPI override..."
+    "$SLEEP_DIR/bc250-update" acpi add || print_warning "Could not re-add the S3 table — run: sudo $SLEEP_DIR/bc250-update"
+}
+
+# sleep_run_upstream install|uninstall: pinned source, checksum-verified, upstream install.sh.
+sleep_run_upstream() {
+    local op="$1" work rc=0
+    work="$(mktemp -d /tmp/bc250-sleep-XXXXXX)"
+    print_info "Downloading BC-250 Sleep ${SLEEP_RELEASE} (${SLEEP_COMMIT:0:12})..."
+    if ! run_with_retry "curl -fL -o \"$work/src.tgz\" \"https://codeload.github.com/superkeka/bc250-sleep/tar.gz/$SLEEP_COMMIT\"" "BC-250 Sleep download"; then
+        rm -rf "$work"; return 1
+    fi
+    if ! echo "$SLEEP_SHA256  $work/src.tgz" | sha256sum -c --quiet -; then
+        print_error "BC-250 Sleep: checksum mismatch — not installing."
+        rm -rf "$work"; return 1
+    fi
+    tar -xzf "$work/src.tgz" --no-same-owner -C "$work" || { rm -rf "$work"; return 1; }
+    if [[ "$op" == install ]]; then
+        # Toolkit fixes on top of the pinned source (external/bc250-steamos/bc250-sleep-patches).
+        local p
+        for p in "$SCRIPT_DIR"/external/bc250-steamos/bc250-sleep-patches/*.patch; do
+            [[ -f "$p" ]] || continue
+            if ! patch -d "$work/bc250-sleep-$SLEEP_COMMIT" -p1 -s --forward < "$p"; then
+                print_error "BC-250 Sleep: toolkit patch $(basename "$p") does not apply — not installing."
+                rm -rf "$work"; return 1
+            fi
+            print_info "Applied $(basename "$p")"
+        done
+        bash "$work/bc250-sleep-$SLEEP_COMMIT/install.sh" || rc=$?
+    else
+        bash "$work/bc250-sleep-$SLEEP_COMMIT/install.sh" --uninstall || rc=$?
+    fi
+    rm -rf "$work"
+    return $rc
+}
+
+# S3 with 8 cores needs nvme.poll_queues=1 (upstream nvme-param.sh, /etc/default/grub.d).
+# If upstream could not write it, put it on GRUB_CMDLINE_LINUX_DEFAULT like the
+# toolkit's other params (removed again by revert_bc250_sleep).
+sleep_ensure_nvme_param() {
+    (( $(nproc --all) >= 16 )) || core_unlock_persist_installed || return 0
+    grep -qs 'nvme\.poll_queues=1' /etc/default/grub.d/*.cfg "$GRUB_DEFAULT" && return 0
+    print_info "Adding kernel parameter nvme.poll_queues=1 (S3 with the core unlock)..."
+    [[ -x "$SLEEP_DIR/nvme-param.sh" ]] && "$SLEEP_DIR/nvme-param.sh" add
+    grep -qs 'nvme\.poll_queues=1' /etc/default/grub.d/*.cfg && return 0
+    print_warning "Upstream could not write it — adding it to $GRUB_DEFAULT."
+    steamos_writable "sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=\"\\([^\"]*\\)\"/GRUB_CMDLINE_LINUX_DEFAULT=\"\\1 nvme.poll_queues=1\"/' \"$GRUB_DEFAULT\" && grub_regen" || {
+        print_error "Could not add nvme.poll_queues=1 — S3 stays off until it is set."
+        return 1
+    }
+    grep -q 'nvme\.poll_queues=1' "$GRUB_DEFAULT"
+}
+
+# A sleep resets the SMU and powers devices down: the CPU overclock (bc250-smu-oc, applied once
+# at boot) is lost, the GPU governor stops steering clocks, fan/CEC state may be gone.
+# bc250-sleep restarts BC250_RESTART_UNITS after every wake-up (only the enabled ones), so list
+# every toolkit service that is safe to re-run. Left out on purpose:
+#   bc250-cec-poweroff-standby (its ExecStop turns the TV off), bc250-recovery-revert,
+#   bc250-sleep-* (its own), kyty-lodhw (a running game uses its socket).
+# bc250-core-unlock re-writes the 8-core mask (6c/12t after S3); nproc --all stays 16, so its
+# auto-reboot does not fire, and the next reboot comes up with 8 cores without the extra one.
+SLEEP_RESTART_UNITS="bc250-core-unlock.service bc250-smu-oc.service cyan-skillfish-governor-smu.service bc250-cu-live-manager.service bc250-cpufreq.service bc250-ksoftirqd-rt.service bc250-cec.service coolercontrold.service toolkit-steamos-fan.service bc250-acpi-heal.service bc250-kyty-tune.service"
+sleep_ensure_restart_units() {
+    local cfg="$SLEEP_DIR/config" cur u add=""
+    [[ -f "$cfg" ]] || return 0
+    cur=$(sed -n 's/^BC250_RESTART_UNITS="\(.*\)"/\1/p' "$cfg" | tail -1)
+    for u in $SLEEP_RESTART_UNITS; do
+        [[ " $cur " == *" $u "* ]] || add+=" $u"
+    done
+    [[ -n "$add" ]] || return 0
+    cur="${cur}${add}"; cur="${cur# }"
+    if grep -q '^BC250_RESTART_UNITS=' "$cfg"; then
+        sed -i "s|^BC250_RESTART_UNITS=.*|BC250_RESTART_UNITS=\"$cur\"|" "$cfg"
+    else
+        echo "BC250_RESTART_UNITS=\"$cur\"" >> "$cfg"
+    fi
+    print_info "Services restarted after every wake-up: $cur"
+}
+
+install_bc250_sleep() {
+    print_step "SLEEP" "BC-250 Sleep (superkeka/bc250-sleep ${SLEEP_RELEASE})"
+    echo -e "  ${DIM}  Steam's Sleep -> ACPI S3 (<1 s down, ~5 s up, ~10 W) or hibernation;${RESET}"
+    echo -e "  ${DIM}  Power Off -> ~5 W and a USB gamepad (blue USB 3.0 port) switches it on.${RESET}"
+    echo -e "  ${DIM}  Needs a P3.00-based BIOS for S3. Builds two kernel modules on the board.${RESET}"
+    echo ""
+    if [[ "$(cat /sys/class/dmi/id/board_name 2>/dev/null)" != "AMD BC-250" ]]; then
+        print_error "This is not an AMD BC-250 board."
+        return 1
+    fi
+    if sleep_installed; then
+        confirm "BC-250 Sleep is installed. Reinstall/update it to ${SLEEP_RELEASE}?" || return 0
+    fi
+    if core_unlock_persist_installed || (( $(nproc --all) >= 16 )); then
+        print_warning "CPU core unlock active: after a sleep (S3 or hibernation) the board runs 6c/12t until"
+        print_warning "the next reboot — the unlock mask resets on every power-off. Kyty games get slower that boot."
+        print_warning "Installing also adds nvme.poll_queues=1 to the kernel command line (needed for S3 with 8 cores)."
+        confirm "Continue?" || return 0
+    fi
+    if ! sleep_run_upstream install; then
+        fail_with_log "BC-250 Sleep installer failed (log: /var/lib/bc250-sleep/update.log)." "BC-250 Sleep — install"
+        return 1
+    fi
+    if ! sleep_installed; then
+        fail_with_log "BC-250 Sleep installation is incomplete." "BC-250 Sleep — verify"
+        return 1
+    fi
+    sleep_ensure_nvme_param || true
+    sleep_ensure_restart_units
+    # Upstream's default is S3. With the software core unlock a hibernation also comes back with
+    # 6 cores (the mask resets on power-off) and upstream saw a hibernation hang in that state.
+    if core_unlock_persist_installed && [[ "$("$SLEEP_DIR/bc250-sleep" mode 2>/dev/null)" == hibernate ]]; then
+        "$SLEEP_DIR/bc250-sleep" mode s3 >/dev/null 2>&1 || true
+    fi
+    print_success "BC-250 Sleep installed. REBOOT once (S3 table, BIOS option, kernel parameter)."
+    echo -e "  ${DIM}  Status: sudo $SLEEP_DIR/bc250-sleep status — log: /var/lib/bc250-sleep/sleep.log${RESET}"
+}
+
+revert_bc250_sleep() {
+    print_step "R-SLEEP" "Revert BC-250 Sleep"
+    if ! sleep_present; then
+        print_info "Not installed."
+        return 0
+    fi
+    [[ "${1:-}" == auto ]] || confirm "Remove BC-250 Sleep (restore the stock sleep and power-off)?" || { print_info "Cancelled."; return 0; }
+    if ! sleep_run_upstream uninstall; then
+        # Offline fallback: what upstream --uninstall removes, without its source.
+        print_warning "Upstream uninstaller unavailable — removing the integration directly."
+        systemctl disable bc250-sleep-boot.service bc250-sleep-update.service 2>/dev/null || true
+        [[ -x "$SLEEP_DIR/bc250-update" ]] && "$SLEEP_DIR/bc250-update" acpi remove || true
+        [[ -x "$SLEEP_DIR/nvme-param.sh" ]] && "$SLEEP_DIR/nvme-param.sh" remove >/dev/null || true
+        rm -f "$SLEEP_BOOT_UNIT" "$SLEEP_UPDATE_UNIT" "$SLEEP_DROPIN" "$SLEEP_POWEROFF_DROPIN" "$SLEEP_KEEP"
+        rmmod bc250_pm 2>/dev/null || true; rmmod gfxcsb 2>/dev/null || true
+        systemctl daemon-reload
+    fi
+    if grep -q 'nvme\.poll_queues=1' "$GRUB_DEFAULT" 2>/dev/null; then
+        steamos_writable "sed -i 's/ nvme\.poll_queues=1//g' \"$GRUB_DEFAULT\" && grub_regen" || true
+    fi
+    if sleep_present; then
+        print_error "BC-250 Sleep removal is incomplete."
+        return 1
+    fi
+    print_success "BC-250 Sleep removed (config $SLEEP_DIR and log /var/lib/bc250-sleep kept). Reboot to finish."
+}
+
+run_sleep_menu() {
+    while true; do
+        print_banner
+        print_section "BC-250 Sleep (superkeka/bc250-sleep ${SLEEP_RELEASE})"
+        echo ""
+        local st="not installed" mode="-" off="-"
+        if sleep_installed; then
+            st="installed"
+            mode="$("$SLEEP_DIR/bc250-sleep" mode 2>/dev/null | tail -1)"
+            off="$("$SLEEP_DIR/bc250-sleep" shutdown 2>/dev/null | tail -1)"
+        elif sleep_present; then
+            st="incomplete"
+        fi
+        echo -e "  Status: ${CYAN}${st}${RESET}   Sleep button: ${CYAN}${mode}${RESET}   Power off: ${CYAN}${off}${RESET}"
+        echo ""
+        print_item "I" "Install / Update"       "Pinned ${SLEEP_RELEASE}, checksum-verified; reboot once after"
+        print_item "S" "Status"                 "What this boot can do (S3, hibernation, wake)"
+        print_item "3" "Sleep button: S3"       "Fast (~5 s wake). With core unlock: 6c/12t until reboot"
+        print_item "H" "Sleep button: Hibernate" "Slow (~1 min). With the software core unlock it also comes back 6c/12t"
+        print_item "W" "Power off: USB wake"    "~5 W, a USB gamepad switches the board on (fresh boot)"
+        print_item "D" "Power off: default"     "The system's own power-off"
+        print_item "U" "Rebuild modules"        "After a kernel/SteamOS update, if the automatic rebuild failed"
+        print_item "R" "Revert"                 "Restore the stock sleep and power-off"
+        print_item "0" "Back" ""
+        echo ""
+        echo -e "  ${BOLD}${CYAN}═════════════════════════════════════════════════════════════════════${RESET}"
+        read -rp "$(echo -e "  ${BOLD}${WHITE}Enter selection:${RESET} ")" sleep_choice
+        case "${sleep_choice^^}" in
+            I) install_bc250_sleep; press_enter ;;
+            R) revert_bc250_sleep; press_enter ;;
+            S|3|H|W|D|U)
+                if ! sleep_installed; then print_error "Install BC-250 Sleep first."; press_enter; continue; fi
+                case "${sleep_choice^^}" in
+                    S) sleep_ensure_restart_units; "$SLEEP_DIR/bc250-sleep" status ;;
+                    3) "$SLEEP_DIR/bc250-sleep" mode s3 ;;
+                    H) "$SLEEP_DIR/bc250-sleep" mode hibernate ;;
+                    W) "$SLEEP_DIR/bc250-sleep" shutdown wake ;;
+                    D) "$SLEEP_DIR/bc250-sleep" shutdown default ;;
+                    U) "$SLEEP_DIR/bc250-update" ;;
+                esac
+                press_enter ;;
+            0) return 0 ;;
+            *) print_error "Invalid selection: '$sleep_choice'"; sleep 1 ;;
+        esac
+    done
+}
+
 # ==============================================================================
 # OVERCLOCK / PERFORMANCE PROFILES
 # ==============================================================================
@@ -7216,6 +7448,8 @@ run_revert_all() {
     echo ""
     run_revert_zram_zswap auto
     echo ""
+    revert_bc250_sleep auto
+    echo ""
     run_revert_acpi_fix
     echo ""
     run_revert_ac3_surround
@@ -8142,6 +8376,7 @@ run_extras_menu() {
         print_item "A" "AIC8800 WiFi/BT Driver"      "Current D80 and legacy DC/DW MCU1 profiles"
         print_item "E" "BE200 Wi-Fi 7 Firmware"      "Install/revert Intel BE200 PCIe firmware (-100/-101 ucode)"
         print_item "F" "Sensors & Fan Control"        "NCT6686D sensors / NCT6687 PWM fan control"
+        print_item "S" "BC-250 Sleep"                 "Real S3 sleep / hibernation + power-off with gamepad wake (superkeka)"
         print_item "H" "HDMI-CEC"                      "TV/receiver control + link-retrain daemon (fixes no-signal after AVR/TV switch)"
         print_item "K" "CoolerControl"                "Install/revert CoolerControl fan-curve daemon + GUI"
         print_item "D" "DS5 Bridge PS Button Fix"    "Install/revert patched hid-playstation.ko — DualSense PS button chord combos"
@@ -8160,6 +8395,7 @@ run_extras_menu() {
             A) run_aic8800_menu ;;
             E) run_be200_menu ;;
             F) run_sensors_menu ;;
+            S) run_sleep_menu ;;
             H) run_cec_menu ;;
             K) run_coolercontrol_menu ;;
             D) run_ds5_bridge_menu ;;
@@ -8283,6 +8519,7 @@ grub_strip_toolkit_params() {
     sed -i 's/ amdgpu\.cs_legacy_8core_metrics=[0-9]*//g; s/amdgpu\.cs_legacy_8core_metrics=[0-9]* //g; s/amdgpu\.cs_legacy_8core_metrics=[0-9]*//g' "$g"
     sed -i 's/ drm\.edid_firmware=[^ "	]*//g; s/drm\.edid_firmware=[^ "	]* //g; s/drm\.edid_firmware=[^ "	]*//g' "$g"
     sed -i 's/ bc250\.gfx1013_v33=1//g; s/bc250\.gfx1013_v33=1 //g; s/bc250\.gfx1013_v33=1//g' "$g"
+    sed -i 's/ nvme\.poll_queues=1//g; s/nvme\.poll_queues=1 //g; s/nvme\.poll_queues=1//g' "$g"
     sed -i 's/ bc250\.revert_all=1//g; s/bc250\.revert_all=1 //g; s/bc250\.revert_all=1//g' "$g"
 }
 
@@ -8291,6 +8528,13 @@ emergency_revert() {
     grub_strip_toolkit_params
     rm -f "$RECOVERY_GRUB_SCRIPT"
     rm -f /boot/acpi_override.cpio
+    # BC-250 Sleep: its own grub.d files (nvme.poll_queues=1, ACPI archive) and drop-ins.
+    [[ -x /etc/bc250-sleep/nvme-param.sh ]] && { /etc/bc250-sleep/nvme-param.sh remove >/dev/null 2>&1 || true; }
+    systemctl disable bc250-sleep-boot.service bc250-sleep-update.service 2>/dev/null || true
+    rm -f /etc/systemd/system/bc250-sleep-boot.service /etc/systemd/system/bc250-sleep-update.service \
+          /etc/systemd/system/systemd-suspend.service.d/bc250-sleep.conf \
+          /etc/systemd/system/systemd-poweroff.service.d/bc250-sleep.conf \
+          /etc/atomic-update.conf.d/bc250-sleep.conf /etc/default/grub.d/bc250-sleep-acpi.cfg
     rm -f /usr/lib/modules/*/updates/amdgpu.ko* 2>/dev/null
     rm -rf /boot/bc250-backup
     rm -rf /opt/bc250-gfx1013

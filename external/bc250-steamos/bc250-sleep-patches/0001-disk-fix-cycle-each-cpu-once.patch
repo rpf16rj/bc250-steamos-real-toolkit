@@ -1,0 +1,36 @@
+bc250-sleep: disk_fix cycles each CPU once
+
+After an S3 sleep, disk_fix takes one thread of every NVMe queue offline
+and back online to reactivate the queues. With nvme.poll_queues=1 (needed
+for S3 with 8 cores) the poll queue spans every thread, so CPU 1 was cycled
+a second time right after the first queue did it, and the board once hung
+bringing it back (sleep at 2026-12-09 23:22, no "awake" line in sleep.log).
+Bringing a thread back reactivates every queue it belongs to, so each CPU
+now goes off and on once at most.
+
+Applies to superkeka/bc250-sleep 809a57c (v1.2.3); applied by the toolkit to
+the downloaded source before upstream's install.sh runs.
+
+--- a/bc250-sleep
++++ b/bc250-sleep
+@@ -281,14 +281,19 @@
+ }
+ # One thread of every disk queue off and on: after a sleep the block layer can leave queues marked
+ # inactive although their threads are online, and reads from those threads then hang for ever.
++# A thread goes off and on once at most: the poll queue (nvme.poll_queues=1) spans every thread,
++# so it would take thread 1 off a second time right after the first queue did, and the board once
++# hung there bringing it back. Bringing a thread back reactivates every queue it belongs to.
+ disk_fix() {
+-	local h c
++	local h c cycled=" "
+ 	for h in /sys/block/nvme0n1/mq/*; do
+ 		for c in $(tr ',' ' ' < "$h/cpu_list"); do
+ 			[ "$c" = 0 ] && continue
+ 			[ "$(cat "/sys/devices/system/cpu/cpu$c/online" 2> /dev/null)" = 1 ] || continue
++			case "$cycled" in *" $c "*) break ;; esac
+ 			echo 0 > "/sys/devices/system/cpu/cpu$c/online" 2> /dev/null
+ 			echo 1 > "/sys/devices/system/cpu/cpu$c/online" 2> /dev/null
++			cycled="$cycled$c "
+ 			break
+ 		done
+ 	done
