@@ -7,7 +7,9 @@ before the toolkit adopted numbered releases.
 
 🇧🇷 Prefere português? Leia o [CHANGELOG.pt-br.md](./CHANGELOG.pt-br.md).
 
-## Unreleased
+## v1.15.0 — 2026-12-10
+
+**HDR10+ in Game Mode, real S3 sleep, the LED bar on WLED, and KytyPS5-Native from the toolkit's fork:**
 
 - **HDR10+ for Game Mode** (Extras → P, experimental): builds SteamOS's own gamescope
   version plus van-i0's dynamic-metadata patch (rootless podman container on SteamOS's

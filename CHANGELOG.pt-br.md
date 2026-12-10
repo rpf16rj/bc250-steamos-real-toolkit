@@ -7,7 +7,9 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
-## Não lançado
+## v1.15.0 — 2026-12-10
+
+**HDR10+ no Modo Jogo, sleep S3 de verdade, a barra de LED no WLED e o KytyPS5-Native pelo fork do toolkit:**
 
 - **HDR10+ no Modo Jogo** (Extras → P, experimental): compila a mesma versão do gamescope
   do SteamOS com o patch de metadados dinâmicos do van-i0 (container podman sem root usando
