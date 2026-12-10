@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rpf16rj <rpf16rj@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:30:00 -0300
+Subject: [PATCH] drm/amdgpu: BC-250 THP-congruent addresses for BO CPU mappings
+
+amdgpu BOs have no shmem file, so drm_gem_get_unmapped_area has nothing
+to defer to and the driver registers no get_unmapped_area at all: a BO
+mapped from its start usually begins mid-2 MiB, and no 2 MiB extent of
+the mapping lines up with the BO. The BC-250 2 MiB CPU fault
+(amdgpu.bc250_huge_fault, 0015) then declines it as "offset not
+congruent" -- 2339 of 18596 misses in a GTA VI session on KytyPS5-Native
+(2026-12-08), and every Mesa/Proton game's buffers the same way.
+
+Place mappings of 2 MiB or more with thp_get_unmapped_area(), congruent
+with the offset inside the BO (not with DRM's fake offset). Only the
+address the kernel picks changes; amdgpu.bc250_thp_align=0 restores the
+old choice.
+
+[bc250-steamos-real-toolkit] Toolkit original; not in MastaG's series.
+---
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -31,13 +31,17 @@
+ #include <drm/drm_pciids.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_vblank.h>
++#include <drm/drm_vma_manager.h>
+ 
+ #include <linux/cc_platform.h>
+ #include <linux/console.h>
+ #include <linux/dynamic_debug.h>
++#include <linux/huge_mm.h>
++#include <linux/mman.h>
+ #include <linux/module.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/pm_runtime.h>
++#include <linux/sched/mm.h>
+ #include <linux/suspend.h>
+ #include <linux/vga_switcheroo.h>
+ 
+@@ -3113,6 +3117,47 @@
+ 	return timeout >= 0 ? 0 : timeout;
+ }
+ 
++/*
++ * BC-250: CPU mappings of BOs at THP-congruent addresses. The kernel picks a DRM mmap's address without
++ * any alignment (amdgpu BOs have no shmem file for drm_gem_get_unmapped_area to defer to), so a BO
++ * mapped from its start usually begins mid-2 MiB and no 2 MiB extent of the mapping lines up with the
++ * BO: the 2 MiB CPU fault (amdgpu.bc250_huge_fault) then declines it ("offset not congruent") for
++ * Mesa's, Kyty's and every game's buffers alike. Place mappings of 2 MiB or more so that the BO's
++ * offset 0 falls on a 2 MiB boundary. Only the address changes; amdgpu.bc250_thp_align=0 restores
++ * the kernel's choice.
++ */
++static bool amdgpu_bc250_thp_align = true;
++module_param_named(bc250_thp_align, amdgpu_bc250_thp_align, bool, 0644);
++MODULE_PARM_DESC(bc250_thp_align,
++		 "Place BO CPU mappings of 2 MiB or more at 2 MiB-congruent addresses (default true)");
++
++static unsigned long amdgpu_get_unmapped_area(struct file *filp, unsigned long uaddr,
++					      unsigned long len, unsigned long pgoff,
++					      unsigned long flags)
++{
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
++	if (READ_ONCE(amdgpu_bc250_thp_align) && len >= SZ_2M && !(flags & MAP_FIXED)) {
++		struct drm_file *priv = filp->private_data;
++		struct drm_device *dev = priv->minor->dev;
++		struct drm_vma_offset_node *node;
++		unsigned long rel = 0;
++		bool found = false;
++
++		drm_vma_offset_lock_lookup(dev->vma_offset_manager);
++		node = drm_vma_offset_lookup_locked(dev->vma_offset_manager, pgoff, len >> PAGE_SHIFT);
++		if (node) {
++			rel = pgoff - drm_vma_node_start(node);
++			found = true;
++		}
++		drm_vma_offset_unlock_lookup(dev->vma_offset_manager);
++		/* congruent with the offset inside the BO, not with DRM's fake offset */
++		if (found)
++			return thp_get_unmapped_area(filp, uaddr, len, rel, flags);
++	}
++#endif
++	return mm_get_unmapped_area(filp, uaddr, len, pgoff, flags);
++}
++
+ static const struct file_operations amdgpu_driver_kms_fops = {
+ 	.owner = THIS_MODULE,
+ 	.open = drm_open,
+@@ -3120,6 +3165,7 @@
+ 	.release = amdgpu_drm_release,
+ 	.unlocked_ioctl = amdgpu_drm_ioctl,
+ 	.mmap = drm_gem_mmap,
++	.get_unmapped_area = amdgpu_get_unmapped_area,
+ 	.poll = drm_poll,
+ 	.read = drm_read,
+ #ifdef CONFIG_COMPAT
