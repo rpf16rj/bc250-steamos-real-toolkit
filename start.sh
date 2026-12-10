@@ -7787,6 +7787,10 @@ KYTY_AMDGPU_PARAMS="amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_en
 KYTY_CMDLINE_STATE="/var/lib/bc250/kyty-cmdline.prev"
 KYTY_SOFTIRQ_UNIT="/etc/systemd/system/bc250-ksoftirqd-rt.service"
 KYTY_COMPACT_CONF="/etc/sysctl.d/90-bc250-kyty-compact.conf"
+KYTY_TUNE_SRC="$SCRIPT_DIR/external/bc250-steamos/bc250-kyty-tune/bc250-kyty-tune"
+KYTY_TUNE_BIN="/etc/bc250/bc250-kyty-tune"
+KYTY_TUNE_UNIT="/etc/systemd/system/bc250-kyty-tune.service"
+KYTY_TUNE_CONF="/etc/bc250-kyty-tune.conf"
 LICHII_REPO="lethevimlet/lichii-bc250"
 LICHII_DIR="${REAL_HOME}/Applications/lichii-bc250"
 LICHII_INSTALL_URL="https://raw.githubusercontent.com/${LICHII_REPO}/main/tools/bc250/bc250-install.sh"
@@ -7967,6 +7971,11 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
         kyty_compact_apply && print_success "vm.compact_unevictable_allowed = $(kyty_compact_state) (${KYTY_COMPACT_CONF##*/})." || \
             print_error "Could not set vm.compact_unevictable_allowed — check ${KYTY_COMPACT_CONF}"
     fi
+    if [[ "$KYTY_SRC_REPO" == "$KYTY_FORK_REPO" ]]; then
+        print_info "Fork build: installing bc250-kyty-tune (memory/CPU/IRQ settings only while kyty_emulator runs)..."
+        kyty_tune_apply && print_success "bc250-kyty-tune.service: $(kyty_tune_state) (settings: ${KYTY_TUNE_CONF})." || \
+            print_error "bc250-kyty-tune failed — check: journalctl -u bc250-kyty-tune"
+    fi
 
     print_success "KytyPS5-Native ${tag} installed. REBOOT (kernel params + render group)."
     print_info "Put each game in its own folder under ~/Games/PS5, then use 'Sync PS5 games to Steam'."
@@ -8048,6 +8057,35 @@ kyty_compact_revert() {
 }
 
 kyty_compact_state() { cat /proc/sys/vm/compact_unevictable_allowed 2>/dev/null || echo "?"; }
+
+# bc250-kyty-tune (spec kyty-perf-tune), installed with the fork's AppImage: while
+# kyty_emulator runs it sets swappiness 10, THP for Kyty's memfd guest memory, faster
+# khugepaged, governor performance, the amdgpu IRQ on CPUs 13-15 and proactive
+# compaction, and restores every value when the game exits. Levers: $KYTY_TUNE_CONF
+# (kept on reinstall, so local edits survive updates).
+kyty_tune_installed() {
+    [[ -f "$KYTY_TUNE_UNIT" ]] && systemctl is-enabled --quiet "${KYTY_TUNE_UNIT##*/}" 2>/dev/null
+}
+
+kyty_tune_apply() {
+    [[ -f "$KYTY_TUNE_SRC" ]] || { print_error "Missing ${KYTY_TUNE_SRC}"; return 1; }
+    bash "$KYTY_TUNE_SRC" install >/dev/null || return 1
+    # install only starts a stopped service: restart so an update runs the new script
+    systemctl restart "${KYTY_TUNE_UNIT##*/}"
+}
+
+kyty_tune_revert() {
+    [[ -f "$KYTY_TUNE_UNIT" || -f "$KYTY_TUNE_BIN" || -f "$KYTY_TUNE_CONF" ]] || return 0
+    systemctl disable --now "${KYTY_TUNE_UNIT##*/}" 2>/dev/null || true   # ExecStopPost restores the values
+    rm -f "$KYTY_TUNE_UNIT" "$KYTY_TUNE_BIN" "$KYTY_TUNE_CONF"
+    rmdir /etc/bc250 2>/dev/null || true
+    systemctl daemon-reload
+}
+
+kyty_tune_state() {
+    kyty_tune_installed || { echo "not installed"; return 0; }
+    systemctl is-active --quiet "${KYTY_TUNE_UNIT##*/}" && echo "on (applied while a game runs)" || echo "installed, not running"
+}
 
 kyty_softirq_state() {
     local c; c=$(ps -o cls=,rtprio= -C ksoftirqd/0 2>/dev/null | awk '{print $1, $2; exit}')
@@ -8145,13 +8183,14 @@ run_kyty_status() {
     echo "  Cmdline: $(grep -oE 'ttm\.pages_limit=[0-9]+|amdgpu\.(sched_policy|vm_update_mode|cwsr_enable)=-?[0-9]+' /proc/cmdline | tr '\n' ' ')"
     echo "  ksoftirqd: $(kyty_softirq_state)$(kyty_softirq_installed && echo " (bc250-ksoftirqd-rt.service)")"
     echo "  Compaction of locked pages: $(kyty_compact_state)$(kyty_compact_installed && echo " (${KYTY_COMPACT_CONF##*/})")"
+    echo "  Kyty tune: $(kyty_tune_state)"
     echo ""
     runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$REAL_USER")/bus" "$img" --doctor || true
 }
 
 revert_kyty() {
     print_step "KYTY" "Revert KytyPS5-Native"
-    confirm "Removes the GPU helper, the zswap tweak, the ksoftirqd service, the compaction sysctl, the kernel parameters and the AppImage (saves are kept). Proceed?" || return 0
+    confirm "Removes the GPU helper, the zswap tweak, the ksoftirqd service, the compaction sysctl, bc250-kyty-tune, the kernel parameters and the AppImage (saves are kept). Proceed?" || return 0
     local img; img=$(kyty_appimage)
     if [[ -n "$img" ]]; then
         kyty_root "$img" --remove-helper || print_error "Upstream --remove-helper reported errors."
@@ -8164,6 +8203,7 @@ revert_kyty() {
     kyty_cmdline_revert || print_error "Could not restore GRUB — check ${GRUB_DEFAULT}.bak-kyty"
     kyty_softirq_revert
     kyty_compact_revert
+    kyty_tune_revert
     kyty_legacy_cleanup
     rm -f "$REAL_HOME/.local/share/applications/kytyps5-native-appimage.desktop" \
           "$REAL_HOME/.local/share/icons/hicolor/scalable/apps/kytyps5-native-appimage.svg"

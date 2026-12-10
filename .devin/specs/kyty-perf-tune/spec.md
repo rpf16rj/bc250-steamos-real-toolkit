@@ -1,6 +1,6 @@
 # Spec: kyty-perf-tune
 
-> Status: testing (user)
+> Status: done (installed with the fork's KytyPS5-Native, toolkit v1.15.0)
 > Created: 2026-12-08 · Owner: user ("especifique e já faça")
 
 ## Goal
@@ -45,13 +45,19 @@ restores the saved values. Levers (1 = on):
 | CPU_GOV | governor → performance | 1 |
 | IRQ_PIN | amdgpu IRQ → CPUs 13-15 | 1 |
 | GPU_HUGE_FAULT | `bc250_huge_fault=Y` (experimental) | 0 |
+| COMPACT | `compact_memory` at game start + `compaction_proactiveness` 60 | 1 |
 
 ## Tasks
 - [x] 1. Investigation
 - [x] 2. Script + unit + conf in `tools/`, `install`/`remove` subcommands
-- [ ] 3. User A/B on hardware (same scene, MangoHud frametime + `status`)
-- [ ] 4. If it helps: integrate into start.sh's Kyty component (install/revert/installed/
-      persist/reapply contract)
+- [x] 3. User runs on hardware (runs 1-4 below; in daily use since 2026-12-08)
+- [x] 4. Integrated (2026-12-10, user: "precisa instalar junto com o kyty do meu fork"):
+      script vendored to `external/bc250-steamos/bc250-kyty-tune/`; Install KytyPS5-Native
+      installs/updates it when the source is the fork (`kyty_tune_apply` = the script's
+      `install` + a restart, conf kept); Revert KytyPS5 removes unit, script and conf
+      (`kyty_tune_revert`, ExecStopPost restores live values); KytyPS5 Status shows it;
+      BC-250 Sleep restarts it after a wake (SLEEP_RESTART_UNITS). Files live in /etc,
+      which survives SteamOS updates, so no atomic-update keep-list entry is needed.
 
 ## Verification
 `bash -n`; dry run with `status`; the user measures frametimes with all levers off vs on,

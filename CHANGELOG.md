@@ -62,7 +62,11 @@ before the toolkit adopted numbered releases.
   MastaG's `bc250` nightly (default) or `rpf16rj/KytyPS5-Native` (`bc250-toolkit`: MastaG's
   latest bc250 plus the toolkit's fixes, built locally and tested on a BC-250 before each
   release). The choice is remembered for updates and shown in the Emulators menu and in
-  KytyPS5 Status.
+  KytyPS5 Status. With the fork, **bc250-kyty-tune** is installed too: only while a game
+  runs it sets swappiness 10, 2 MiB pages for Kyty's guest memory, faster khugepaged,
+  governor performance, the amdgpu interrupt on CPUs 13-15 and proactive compaction, and
+  puts every value back when the game exits (levers: `/etc/bc250-kyty-tune.conf`, kept on
+  updates; removed by Revert KytyPS5).
 - **KytyPS5-Native: ksoftirqd above the game's real-time threads**
   (`bc250-ksoftirqd-rt.service`, from MastaG's bc250-fixes 1-5). Kyty runs a
   game's threads at real-time priority, so the kernel's softirq threads waited

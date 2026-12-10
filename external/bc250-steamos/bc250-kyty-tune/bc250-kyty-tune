@@ -1,9 +1,10 @@
 #!/bin/bash
 # bc250-kyty-tune: kernel/memory settings for KytyPS5-Native, applied only while kyty_emulator
-# runs and restored when it exits. Spec: .devin/specs/kyty-perf-tune/spec.md
+# runs and restored when it exits. Installed by the BC-250 toolkit with the fork's KytyPS5-Native.
+# Spec: .devin/specs/kyty-perf-tune/spec.md
 #   bc250-kyty-tune watch     (the service: apply on start, restore on exit)
 #   bc250-kyty-tune apply|restore|status
-#   sudo ./bc250-kyty-tune install|remove   (from the tools/ folder)
+#   sudo bc250-kyty-tune install|remove   (the toolkit runs these with its own copy)
 set -u
 
 CONF=/etc/bc250-kyty-tune.conf

@@ -65,7 +65,11 @@ como histórico datado de antes da adoção de versões numeradas.
   `bc250` do MastaG (padrão) ou `rpf16rj/KytyPS5-Native` (`bc250-toolkit`: o bc250 mais recente
   do MastaG com as correções do toolkit, compilado localmente e testado num BC-250 antes de
   cada release). A escolha fica salva para as atualizações e aparece no menu de Emuladores e
-  no KytyPS5 Status.
+  no KytyPS5 Status. Com o fork, o **bc250-kyty-tune** é instalado junto: só enquanto um jogo
+  roda ele usa swappiness 10, páginas de 2 MiB para a memória do Kyty, khugepaged mais rápido,
+  governor performance, a interrupção da amdgpu nas CPUs 13-15 e compactação proativa, e
+  devolve todos os valores quando o jogo fecha (opções: `/etc/bc250-kyty-tune.conf`, mantido
+  nas atualizações; removido pelo Revert KytyPS5).
 - **KytyPS5-Native: ksoftirqd acima das threads de tempo real do jogo**
   (`bc250-ksoftirqd-rt.service`, do bc250-fixes 1-5 da MastaG). O Kyty roda as
   threads do jogo em prioridade de tempo real; as threads de softirq do kernel
