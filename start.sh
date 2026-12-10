@@ -7317,6 +7317,7 @@ run_status() {
     local gfx1013_src; gfx1013_src=$(cat /opt/bc250-gfx1013/*/BC250_MESA_SOURCE 2>/dev/null | tail -n1)
     [[ -n "$gfx1013_src" ]] && gfx1013_label="$gfx1013_label (Mesa: ${gfx1013_src})"
     echo -e "  ${CYAN}GFX1013 Compute Fix${RESET} ${gfx1013_icon} ${gfx1013_color}${gfx1013_label}${RESET}"
+    hdr10plus_installed && echo -e "  ${CYAN}HDR10+ Game Mode${RESET} $(hdr10plus_status_label)"
 
     local wifi_icon wifi_color wifi_label
     if aic8800_installed; then
@@ -7482,6 +7483,8 @@ run_revert_all() {
     run_revert_ram_split
     echo ""
     run_revert_gfx1013_fix
+    echo ""
+    revert_hdr10plus_gamescope
     echo ""
     run_revert_aic8800_wifi
     echo ""
@@ -8436,6 +8439,228 @@ run_emulators_menu() {
     done
 }
 
+# ==============================================================================
+# HDR10+ FOR GAME MODE (experimental)
+# ==============================================================================
+# Kernel patch 0020 (Combined Fix) carries a per-frame HDR10+ VSIF from the
+# connector property BC250_HDR10PLUS_VSIF; this builds SteamOS's own gamescope
+# version + van-i0's patch that measures each frame and fills that property.
+# /usr/local is on the A/B rootfs here, so everything lives in /var/lib/bc250
+# (survives updates) and is reached through a PATH entry in the user's
+# environment.d. The `gamescope` wrapper picks the patched binary only while
+# its BUILT_FOR matches the installed gamescope package and the kernel has the
+# property; otherwise it runs /usr/bin/gamescope. Revert = delete two paths.
+HDR10P_DIR="/var/lib/bc250/hdr10plus"
+HDR10P_SRC_DIR="$SCRIPT_DIR/external/bc250-steamos/bc250-hdr10plus"
+HDR10P_KPARAM="/sys/module/amdgpu/parameters/bc250_hdr10plus_vsif"
+hdr10plus_env_file() { echo "$REAL_HOME/.config/environment.d/90-bc250-hdr10plus.conf"; }
+
+hdr10plus_installed() { [[ -x "$HDR10P_DIR/gamescope" && -f "$(hdr10plus_env_file)" ]]; }
+
+hdr10plus_status_label() {
+    hdr10plus_installed || { echo "not installed"; return; }
+    local want have
+    want=$(cat "$HDR10P_DIR/BUILT_FOR" 2>/dev/null)
+    have=$(pacman -Q gamescope 2>/dev/null | awk '{print $2}')
+    if [[ ! -e "$HDR10P_KPARAM" ]]; then
+        echo "inactive — kernel lacks the HDR10+ patch (install the Combined Fix)"
+    elif [[ "$want" != "$have" ]]; then
+        echo "inactive — built for gamescope ${want:-?}, system has ${have:-?} (reinstall to rebuild)"
+    else
+        echo "active (gamescope $have + HDR10+)"
+    fi
+}
+
+install_hdr10plus_gamescope() {
+    print_step "HDR10+" "HDR10+ for Game Mode (experimental)"
+    if [[ ! -e "$HDR10P_KPARAM" ]]; then
+        print_error "The running kernel has no HDR10+ support (amdgpu bc250_hdr10plus_vsif missing)."
+        print_info "Install/update the Combined Fix (Install / Revert Manual → 10) and reboot first."
+        return 1
+    fi
+    pacman -Q gamescope >/dev/null 2>&1 || { print_error "gamescope package not found."; return 1; }
+    command -v podman >/dev/null 2>&1 || { print_error "podman not found (ships with SteamOS 3.9)."; return 1; }
+    print_info "Builds SteamOS's gamescope $(pacman -Q gamescope | awk '{print $2}') + the HDR10+ patch in a podman"
+    print_info "container using SteamOS's own repos (first run downloads ~1 GB, ~10 min)."
+
+    local uid; uid=$(id -u "$REAL_USER")
+    local out="$REAL_HOME/.cache/bc250-hdr10plus/out"
+    if ! runuser -u "$REAL_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" HOME="$REAL_HOME" \
+            bash -c "cd '$HDR10P_SRC_DIR' && ./build-gamescope.sh --out '$out'"; then
+        print_error "Build failed — nothing was installed."
+        return 1
+    fi
+
+    install -d -m 0755 "$HDR10P_DIR" "$HDR10P_DIR/bin"
+    install -m 0755 "$out/gamescope" "$HDR10P_DIR/gamescope"
+    install -m 0644 "$out/BUILT_FOR" "$HDR10P_DIR/BUILT_FOR"
+    # Same capability Valve's binary has (realtime/nice for the compositor).
+    setcap cap_sys_nice=eip "$HDR10P_DIR/gamescope" || print_warning "setcap failed — gamescope runs without cap_sys_nice."
+    cat > "$HDR10P_DIR/bin/gamescope" <<EOF
+#!/bin/bash
+# BC-250 toolkit: HDR10+ gamescope selector. Runs the patched build only while
+# it matches the installed gamescope package and the kernel has HDR10+ support.
+d=$HDR10P_DIR
+want=\$(cat "\$d/BUILT_FOR" 2>/dev/null)
+have=\$(pacman -Q gamescope 2>/dev/null); have=\${have#* }
+if [[ -n \$want && \$want == "\$have" && -x \$d/gamescope && -e $HDR10P_KPARAM ]]; then
+    export GAMESCOPE_HDR10PLUS_DYNAMIC=\${GAMESCOPE_HDR10PLUS_DYNAMIC:-1}
+    exec "\$d/gamescope" "\$@"
+fi
+echo "bc250-hdr10plus: using /usr/bin/gamescope (patched build is for '\${want:-?}', system has '\${have:-?}')" >&2
+exec /usr/bin/gamescope "\$@"
+EOF
+    chmod 0755 "$HDR10P_DIR/bin/gamescope"
+
+    local envf; envf=$(hdr10plus_env_file)
+    runuser -u "$REAL_USER" -- mkdir -p "$(dirname "$envf")"
+    printf '# BC-250 toolkit: HDR10+ gamescope (remove this file to go back to stock)\nPATH=%s:$PATH\n' \
+        "$HDR10P_DIR/bin" > "$envf"
+    chown "$REAL_USER:" "$envf"
+
+    print_success "Installed: $(hdr10plus_status_label)"
+    print_info "Takes effect the next time Game Mode starts (switch to Desktop and back, or reboot)."
+    print_info "Turn HDR on in Steam; an HDR10+ TV should show HDR10+ instead of HDR."
+    print_info "If Game Mode ever fails to start: from Desktop/SSH delete $envf"
+}
+
+revert_hdr10plus_gamescope() {
+    local envf; envf=$(hdr10plus_env_file)
+    [[ -e "$envf" || -d "$HDR10P_DIR" ]] || { print_info "HDR10+ gamescope not installed."; return 0; }
+    rm -f "$envf"
+    rm -rf "$HDR10P_DIR"
+    print_success "HDR10+ gamescope removed — Valve's gamescope runs from the next Game Mode start."
+}
+
+run_hdr10plus_menu() {
+    while true; do
+        print_banner
+        print_section "HDR10+ for Game Mode (experimental)"
+        echo -e "  Status: $(hdr10plus_status_label)"
+        echo -e "  ${DIM}Per-frame HDR10+ metadata from gamescope (van-i0 patch) over the Combined Fix kernel.${RESET}"
+        echo -e "  ${DIM}Needs an HDR10+ TV and HDR enabled in Steam. Falls back to stock gamescope on its own${RESET}"
+        echo -e "  ${DIM}after a SteamOS update until rebuilt.${RESET}"
+        echo ""
+        print_item "1" "Install / Rebuild" "Build SteamOS's gamescope version + HDR10+ patch and enable it"
+        print_item "2" "Revert"            "Back to Valve's gamescope"
+        print_item "0" "Back" ""
+        echo ""
+        read -rp "$(echo -e "  ${BOLD}${WHITE}Enter selection:${RESET} ")" h_choice
+        case "$h_choice" in
+            1) install_hdr10plus_gamescope; press_enter ;;
+            2) revert_hdr10plus_gamescope;  press_enter ;;
+            0) return 0 ;;
+            *) print_error "Invalid selection: '$h_choice'"; sleep 1 ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# LED BAR → WLED (rpf16rj/steamos-led-wled)
+# ==============================================================================
+# Mirrors Steam's LED bar to a WLED controller (UDP realtime): boot/sleep/wake
+# animations, the PS5-style orange rest glow while asleep, blue→white while a
+# KytyPS5-Native game runs. Upstream's interactive install.sh builds the
+# leds-valve-shim module, installs the server to /opt and writes
+# /etc/steamos-led-wled.conf. Updating only swaps the server files and keeps
+# that config (install.sh would regenerate it from its prompts).
+LED_WLED_REPO="rpf16rj/steamos-led-wled"
+LED_WLED_DIR="/opt/steamos-led-wled"
+LED_WLED_CONF="/etc/steamos-led-wled.conf"
+LED_WLED_SVC="steamos-led-wled.service"
+
+led_wled_installed() { [[ -f "$LED_WLED_DIR/led_server.py" && -f /etc/systemd/system/$LED_WLED_SVC ]]; }
+
+led_wled_status_label() {
+    led_wled_installed || { echo "not installed"; return; }
+    local v; v=$(cat "$LED_WLED_DIR/VERSION" 2>/dev/null)
+    echo "${v:+v$v, }service $(systemctl is-active "$LED_WLED_SVC" 2>/dev/null)"
+}
+
+# Downloads the newest tagged version (master if there is no tag) into $1;
+# prints the version it got.
+led_wled_fetch() {
+    local work="$1" tag url
+    tag=$(curl -fsSL "https://api.github.com/repos/${LED_WLED_REPO}/tags?per_page=1" 2>/dev/null \
+          | python3 -c 'import json,sys; t=json.load(sys.stdin); print(t[0]["name"] if t else "")' 2>/dev/null)
+    if [[ -n "$tag" ]]; then
+        url="https://github.com/${LED_WLED_REPO}/archive/refs/tags/${tag}.tar.gz"
+    else
+        url="https://github.com/${LED_WLED_REPO}/archive/refs/heads/master.tar.gz"
+    fi
+    run_with_retry "curl -fsSL -o \"$work/led.tar.gz\" \"$url\"" "LED bridge download" >/dev/null || return 1
+    tar -xzf "$work/led.tar.gz" -C "$work" --strip-components=1 || return 1
+    [[ -f "$work/install.sh" && -f "$work/server/led_server.py" ]] || return 1
+    tr -d '[:space:]' < "$work/VERSION" 2>/dev/null || echo "${tag:-master}"
+}
+
+install_led_wled() {
+    print_step "LED" "LED bar → WLED bridge (${LED_WLED_REPO})"
+    echo -e "  ${DIM}  Needs a WLED controller (ESP8266/ESP32) on the network; the installer finds it or asks for its IP.${RESET}"
+    local work ver
+    work=$(mktemp -d /tmp/bc250-led-XXXXXX)
+    if ! ver=$(led_wled_fetch "$work"); then
+        rm -rf "$work"; fail_with_log "Could not download ${LED_WLED_REPO}." "LED bridge — download"; return 1
+    fi
+
+    if led_wled_installed && ! confirm "Already installed ($(led_wled_status_label)). Run the full installer again (asks the WLED settings again and rewrites ${LED_WLED_CONF})? No = update the server only, keep the config"; then
+        print_info "Updating the LED server to v${ver} (config kept)..."
+        install -m755 "$work/server/led_server.py" "$LED_WLED_DIR/led_server.py" &&
+            install -m755 "$work/server/steam_effects.py" "$LED_WLED_DIR/steam_effects.py" || {
+            rm -rf "$work"; print_error "Failed to update the server files."; return 1; }
+    else
+        print_info "Running the upstream installer v${ver} (interactive)..."
+        if ! (cd "$work" && bash ./install.sh); then
+            rm -rf "$work"; fail_with_log "The LED installer failed." "LED bridge — install.sh"; return 1
+        fi
+    fi
+    echo "$ver" > "$LED_WLED_DIR/VERSION"
+    systemctl restart "$LED_WLED_SVC" 2>/dev/null || true
+    rm -rf "$work"
+    print_success "LED bridge: $(led_wled_status_label)"
+    print_info "Config: ${LED_WLED_CONF} — log: journalctl -u ${LED_WLED_SVC} -f"
+    print_info "Overlays can be toggled in Game Mode with the Toolkit SteamOS Control Decky plugin (Extras → Z)."
+}
+
+revert_led_wled() {
+    print_step "R-LED" "Remove the LED bar → WLED bridge"
+    led_wled_installed || [[ -e "$LED_WLED_DIR" ]] || { print_info "LED bridge not installed."; return 0; }
+    confirm "Removes the service, the kernel module and ${LED_WLED_DIR} (and its config). Proceed?" || return 0
+    local work ver
+    work=$(mktemp -d /tmp/bc250-led-XXXXXX)
+    if ver=$(led_wled_fetch "$work") && [[ -f "$work/uninstall.sh" ]]; then
+        (cd "$work" && bash ./uninstall.sh) || print_warning "uninstall.sh reported an error."
+    else
+        print_warning "Could not download the uninstaller; removing the service and files directly."
+        systemctl disable --now "$LED_WLED_SVC" 2>/dev/null || true
+        rm -f "/etc/systemd/system/$LED_WLED_SVC"; systemctl daemon-reload
+    fi
+    rm -rf "$work" "$LED_WLED_DIR"
+    print_success "LED bridge removed."
+}
+
+run_led_wled_menu() {
+    while true; do
+        print_banner
+        print_section "LED Bar → WLED"
+        echo -e "  Status: $(led_wled_status_label)"
+        echo -e "  ${DIM}Steam's LED bar on a WLED strip: boot/sleep/wake animations, orange rest glow while asleep,${RESET}"
+        echo -e "  ${DIM}blue→white while a PS5 game runs. Needs a WLED controller on the network.${RESET}"
+        echo ""
+        print_item "1" "Install / Update" "Install, or update the server keeping your WLED settings"
+        print_item "2" "Remove"           "Service, kernel module and files"
+        print_item "0" "Back" ""
+        echo ""
+        read -rp "$(echo -e "  ${BOLD}${WHITE}Enter selection:${RESET} ")" l_choice
+        case "$l_choice" in
+            1) install_led_wled; press_enter ;;
+            2) revert_led_wled;  press_enter ;;
+            0) return 0 ;;
+            *) print_error "Invalid selection: '$l_choice'"; sleep 1 ;;
+        esac
+    done
+}
+
 run_extras_menu() {
     while true; do
         print_banner
@@ -8446,6 +8671,8 @@ run_extras_menu() {
         print_item "F" "Sensors & Fan Control"        "NCT6686D sensors / NCT6687 PWM fan control"
         print_item "S" "BC-250 Sleep"                 "Real S3 sleep / hibernation + power-off with gamepad wake (superkeka)"
         print_item "H" "HDMI-CEC"                      "TV/receiver control + link-retrain daemon (fixes no-signal after AVR/TV switch)"
+        print_item "L" "LED Bar → WLED"               "Steam's LED bar on a WLED strip (rest glow, PS5 game colors) — status: $(led_wled_status_label)"
+        print_item "P" "HDR10+ for Game Mode"         "Experimental: per-frame HDR10+ via patched gamescope — status: $(hdr10plus_status_label)"
         print_item "K" "CoolerControl"                "Install/revert CoolerControl fan-curve daemon + GUI"
         print_item "D" "DS5 Bridge PS Button Fix"    "Install/revert patched hid-playstation.ko — DualSense PS button chord combos"
         print_item "X" "Xbox Wireless Adapter"        "Install/revert xone driver for Xbox One/Series controllers"
@@ -8465,6 +8692,8 @@ run_extras_menu() {
             F) run_sensors_menu ;;
             S) run_sleep_menu ;;
             H) run_cec_menu ;;
+            L) run_led_wled_menu ;;
+            P) run_hdr10plus_menu ;;
             K) run_coolercontrol_menu ;;
             D) run_ds5_bridge_menu ;;
             X) run_xbox_adapter_menu ;;
