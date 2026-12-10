@@ -4707,9 +4707,33 @@ revert_fsr4_proton() {
 # mismatch returns non-zero and the caller falls back to a local build.
 # A Mesa that fails its checks is never installed: a broken RADV would take
 # down Game Mode (gamescope needs Vulkan), so the guard stays strict.
+# Mesh-mode menu answer -> build-mesa.sh flags. Default (Enter): Mesa main + MastaG's
+# current mesa-git series (unpinned); 1 = pinned stable MastaG set; 2 = lonewolf native mesh.
+gfx1013_mesh_flag() {
+    case "$1" in
+        2|n|N|native) print_info "Using native mesh shader mode." >&2; echo "--native-mesh" ;;
+        1|m|M|mastag) print_info "Using MastaG mesh shader mode (pinned Mesa)." >&2; echo "--mastag-mesh" ;;
+        *) print_info "Using MastaG on Mesa main (git, unpinned)." >&2; echo "--mastag-mesh --mesa-git" ;;
+    esac
+}
+
+# Builds Mesa with the chosen flags. Mesa main moves every day: when a --mesa-git build
+# fails (a MastaG patch that no longer applies, a new build dependency), the pinned
+# stable MastaG set is built instead, so the GPU is never left without the patched RADV.
+gfx1013_build_mesa() {
+    local mesa_dir=$1 mesh_flag=$2
+    runuser -u "$REAL_USER" -- bash -c "cd '$mesa_dir' && ./build-mesa.sh ${mesh_flag}" && return 0
+    [[ "$mesh_flag" == *--mesa-git* ]] || return 1
+    print_warning "Mesa main did not build with MastaG's current series; building the pinned stable MastaG set instead."
+    gfx1013_try_mesa_prebuilt "$mesa_dir" "--mastag-mesh" && return 0
+    runuser -u "$REAL_USER" -- bash -c "cd '$mesa_dir' && ./build-mesa.sh --mastag-mesh"
+}
+
 gfx1013_try_mesa_prebuilt() {
     local mesa_dir=$1 mesh_flag=$2
     [ "${BC250_NO_PREBUILT:-0}" = "1" ] && return 1
+    # Mesa main is built from source: no prebuilt matches an unpinned tree.
+    [[ "$mesh_flag" == *--mesa-git* ]] && return 1
     command -v curl >/dev/null || return 1
     command -v zstd >/dev/null || return 1
     local version mesa_ver mesh glibc_have asset base dl manifest glibc_need lowest pdir series phash p
@@ -4880,13 +4904,12 @@ install_gfx1013_fix() {
     echo -e "  ${DIM}     MESH+TASK, barycentrics, DGC and indexed draws. Opt-in per-game.${RESET}"
     echo -e "  ${DIM}  2) Native (lonewolf): Native MESH only on GFX10, no GFX10.3 spoof${RESET}"
     echo -e "  ${DIM}     MESH always available, no TASK shader support. No env var needed.${RESET}"
+    echo -e "  ${DIM}  3) MastaG on Mesa main: today's Mesa git + MastaG's current mesa-git series${RESET}"
+    echo -e "  ${DIM}     (DirectMesh, FSR4), unpinned; falls back to 1 if it does not build.${RESET}"
     echo ""
     local mesh_choice
-    read -rp "  Select mesh shader mode [1-MastaG/2-Native] (default 1): " mesh_choice
-    case "$mesh_choice" in
-        2|n|N|native) mesh_flag="--native-mesh"; print_info "Using native mesh shader mode." ;;
-        *) mesh_flag="--mastag-mesh"; print_info "Using MastaG mesh shader mode." ;;
-    esac
+    read -rp "  Select mesh shader mode [1-MastaG/2-Native/3-Mesa main] (default 3): " mesh_choice
+    mesh_flag=$(gfx1013_mesh_flag "$mesh_choice")
     echo ""
 
     if ! confirm "Continue with the GFX1013 compute queue fix?"; then
@@ -4951,7 +4974,7 @@ install_gfx1013_fix() {
         fi
 
         print_info "Step 7/7: Building Mesa/RADV (mesh: ${mesh_flag}) (this may take 10-15 minutes)..."
-        if ! runuser -u "$REAL_USER" -- bash -c "cd '$mesa_dir' && ./build-mesa.sh ${mesh_flag}"; then
+        if ! gfx1013_build_mesa "$mesa_dir" "$mesh_flag"; then
             fail_with_log "Mesa build failed. Kernel patches are installed, but Mesa/RADV patches were not applied. Async compute may not work correctly." "GFX1013 Fix — build-mesa.sh"
             return 1
         fi
@@ -5105,13 +5128,11 @@ install_combined_fix() {
         echo -e "  ${CYAN}Mesh Shader Mode:${RESET}"
         echo -e "  ${DIM}  1) MastaG (default): DirectMesh v1.4 mesh+task shaders via RADV_DIRECTMESH=1${RESET}"
         echo -e "  ${DIM}  2) Native (lonewolf): Native MESH only on GFX10, no GFX10.3 spoof${RESET}"
+        echo -e "  ${DIM}  3) MastaG on Mesa main (git, unpinned; falls back to 1 if it does not build)${RESET}"
         echo ""
         local mesh_choice
-        read -rp "  Select mesh shader mode [1-MastaG/2-Native] (default 1): " mesh_choice
-        case "$mesh_choice" in
-            2|n|N|native) mesh_flag="--native-mesh"; print_info "Using native mesh shader mode." ;;
-            *) mesh_flag="--mastag-mesh"; print_info "Using MastaG mesh shader mode." ;;
-        esac
+        read -rp "  Select mesh shader mode [1-MastaG/2-Native/3-Mesa main] (default 3): " mesh_choice
+        mesh_flag=$(gfx1013_mesh_flag "$mesh_choice")
     fi
     echo ""
 
@@ -5174,7 +5195,7 @@ install_combined_fix() {
                 fi
 
                 print_info "Building Mesa/RADV (mesh: ${mesh_flag}) (this may take 10-15 minutes)..."
-                if ! runuser -u "$REAL_USER" -- bash -c "cd '$mesa_dir' && ./build-mesa.sh ${mesh_flag}"; then
+                if ! gfx1013_build_mesa "$mesa_dir" "$mesh_flag"; then
                     fail_with_log "Mesa build failed. Kernel patches are installed, but Mesa/RADV patches were not applied. Async compute may not work correctly." "Combined Fix — build-mesa.sh"
                     return 1
                 fi
@@ -7046,6 +7067,8 @@ run_status() {
     else
         gfx1013_icon="$DIM"; gfx1013_color="$DIM"; gfx1013_label="not installed"
     fi
+    local gfx1013_src; gfx1013_src=$(cat /opt/bc250-gfx1013/*/BC250_MESA_SOURCE 2>/dev/null | tail -n1)
+    [[ -n "$gfx1013_src" ]] && gfx1013_label="$gfx1013_label (Mesa: ${gfx1013_src})"
     echo -e "  ${CYAN}GFX1013 Compute Fix${RESET} ${gfx1013_icon} ${gfx1013_color}${gfx1013_label}${RESET}"
 
     local wifi_icon wifi_color wifi_label

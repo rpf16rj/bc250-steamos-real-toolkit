@@ -13,6 +13,11 @@ MESA_PREFIX="/opt/bc250-gfx1013/${VERSION}"
 
 # Mesh shader mode: "mastag" (default, GFX10.3 spoof + mesh/task) or "native" (lonewolf, MESH only)
 MESH_MODE="mastag"
+# Mesa source: "stable" (pinned tarball + vendored series) or "git" (--mesa-git: Mesa main as
+# of this build + MastaG's current patches/mesa-git series, both unpinned, fetched now).
+MESA_SOURCE="stable"
+MESA_GIT_URL=https://gitlab.freedesktop.org/mesa/mesa.git
+MASTAG_REPO_URL=https://github.com/MastaG/linux-cachyos-bc250.git
 
 die() { echo "FATAL: $*" >&2; exit 1; }
 step() { echo; echo "==> $*"; }
@@ -28,16 +33,23 @@ while [[ $# -gt 0 ]]; do
             MESH_MODE="mastag"
             shift
             ;;
+        --mesa-git)
+            MESA_SOURCE="git"
+            shift
+            ;;
         *)
-            die "Unknown argument: $1\nUsage: $0 [--native-mesh|--mastag-mesh]"
+            die "Unknown argument: $1\nUsage: $0 [--native-mesh|--mastag-mesh] [--mesa-git]"
             ;;
     esac
 done
 
+# MastaG's mesa-git series is DirectMesh (mastag) only.
+[[ "$MESA_SOURCE" == git && "$MESH_MODE" == native ]] && die "--mesa-git has no native-mesh series (MastaG's mesa-git set is DirectMesh)"
 echo "Mesh shader mode: ${MESH_MODE}"
+echo "Mesa source: ${MESA_SOURCE}"
 
 # Check dependencies
-for cmd in meson ninja sha256sum wget cc strings; do
+for cmd in meson ninja sha256sum wget cc strings git; do
     command -v "$cmd" >/dev/null 2>&1 || die "required command missing: $cmd"
 done
 
@@ -49,35 +61,57 @@ done
 # Check for glslangValidator (needed for shader compilation)
 command -v glslangValidator >/dev/null 2>&1 || die "glslangValidator not found. Install it with: sudo pacman -S glslang"
 
-step "Download Mesa ${MESA_VERSION}"
-mkdir -p "$BUILD_ROOT"
-cd "$BUILD_ROOT"
-if [[ -f "mesa-${MESA_VERSION}.tar.xz" ]]; then
-    echo "Tarball already downloaded"
-elif [[ -f "${HERE}/vendor/mesa-${MESA_VERSION}.tar.xz" ]]; then
-    echo "Using vendored tarball"
-    cp "${HERE}/vendor/mesa-${MESA_VERSION}.tar.xz" .
+if [[ "$MESA_SOURCE" == git ]]; then
+    step "Fetch Mesa main and MastaG's current mesa-git patch series (unpinned)"
+    mkdir -p "$BUILD_ROOT"
+    cd "$BUILD_ROOT"
+    rm -rf mesa-git mastag-mesa-git
+    git clone --depth 1 "$MESA_GIT_URL" mesa-git || die "could not clone Mesa main from ${MESA_GIT_URL}"
+    git clone --depth 1 --filter=blob:none --sparse "$MASTAG_REPO_URL" mastag-mesa-git \
+        || die "could not clone ${MASTAG_REPO_URL}"
+    git -C mastag-mesa-git sparse-checkout set patches/mesa-git >/dev/null
+    GIT_PATCH_DIR="$BUILD_ROOT/mastag-mesa-git/patches/mesa-git"
+    ls "$GIT_PATCH_DIR"/*.patch >/dev/null 2>&1 || die "MastaG's patches/mesa-git has no patches"
+    # The series is whatever MastaG ships now, in file-name order (0001-0007 at the time of writing).
+    (cd "$GIT_PATCH_DIR" && ls -1 *.patch | sort) > "$GIT_PATCH_DIR/series"
+    MESA_GIT_REV=$(git -C mesa-git rev-parse --short=12 HEAD)
+    MASTAG_GIT_REV=$(git -C mastag-mesa-git rev-parse --short=12 HEAD)
+    echo "Mesa main ${MESA_GIT_REV} ($(git -C mesa-git log -1 --format=%cd --date=short)), MastaG ${MASTAG_GIT_REV}"
+    cd mesa-git
 else
-    if ! wget -O "mesa-${MESA_VERSION}.tar.xz" "$MESA_TARBALL_URL"; then
-        die "Failed to download Mesa tarball from ${MESA_TARBALL_URL}. The server may be offline. A vendored copy can be placed at ${HERE}/vendor/mesa-${MESA_VERSION}.tar.xz"
+    step "Download Mesa ${MESA_VERSION}"
+    mkdir -p "$BUILD_ROOT"
+    cd "$BUILD_ROOT"
+    if [[ -f "mesa-${MESA_VERSION}.tar.xz" ]]; then
+        echo "Tarball already downloaded"
+    elif [[ -f "${HERE}/vendor/mesa-${MESA_VERSION}.tar.xz" ]]; then
+        echo "Using vendored tarball"
+        cp "${HERE}/vendor/mesa-${MESA_VERSION}.tar.xz" .
+    else
+        if ! wget -O "mesa-${MESA_VERSION}.tar.xz" "$MESA_TARBALL_URL"; then
+            die "Failed to download Mesa tarball from ${MESA_TARBALL_URL}. The server may be offline. A vendored copy can be placed at ${HERE}/vendor/mesa-${MESA_VERSION}.tar.xz"
+        fi
     fi
+
+    step "Verify Mesa tarball checksum"
+    if ! echo "${MESA_TARBALL_SHA256}  mesa-${MESA_VERSION}.tar.xz" | sha256sum -c -; then
+        die "Mesa tarball checksum verification failed"
+    fi
+
+    step "Extract Mesa tarball"
+    if [[ -d "mesa-${MESA_VERSION}" ]]; then
+        echo "Already extracted, removing old directory"
+        rm -rf "mesa-${MESA_VERSION}"
+    fi
+    tar xf "mesa-${MESA_VERSION}.tar.xz"
+    cd "mesa-${MESA_VERSION}"
 fi
 
-step "Verify Mesa tarball checksum"
-if ! echo "${MESA_TARBALL_SHA256}  mesa-${MESA_VERSION}.tar.xz" | sha256sum -c -; then
-    die "Mesa tarball checksum verification failed"
-fi
-
-step "Extract Mesa tarball"
-if [[ -d "mesa-${MESA_VERSION}" ]]; then
-    echo "Already extracted, removing old directory"
-    rm -rf "mesa-${MESA_VERSION}"
-fi
-tar xf "mesa-${MESA_VERSION}.tar.xz"
-cd "mesa-${MESA_VERSION}"
 
 step "Apply Mesa patches from bc250-gfx1013-fix (mode: ${MESH_MODE})"
-if [[ "$MESH_MODE" == "native" ]]; then
+if [[ "$MESA_SOURCE" == git ]]; then
+    PATCH_DIR="$GIT_PATCH_DIR"
+elif [[ "$MESH_MODE" == "native" ]]; then
     PATCH_DIR="${HERE}/patches/mesa-native-mesh"
 else
     PATCH_DIR="${HERE}/patches/mesa"
@@ -203,6 +237,12 @@ else
         || die "ac_gpu_info.c lacks the GFX1013 compute-queue fix — patches were not applied"
 fi
 echo "Verified: installed Mesa carries the ${MESH_MODE} patch-set"
+# Which source this prefix holds (the toolkit's status line reads it).
+if [[ "$MESA_SOURCE" == git ]]; then
+    echo "mesa-git ${MESA_GIT_REV} mastag ${MASTAG_GIT_REV} built $(date +%F)" | sudo tee "${MESA_PREFIX}/BC250_MESA_SOURCE" >/dev/null
+else
+    echo "stable ${MESA_VERSION} built $(date +%F)" | sudo tee "${MESA_PREFIX}/BC250_MESA_SOURCE" >/dev/null
+fi
 
 step "Configure Mesa 32-bit build"
 CROSS_FILE="/usr/share/meson/cross/lib32"

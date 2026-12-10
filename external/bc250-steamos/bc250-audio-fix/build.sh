@@ -405,6 +405,19 @@ git --git-dir="$PARKED" --work-tree="$TREE" checkout -f -- \
     drivers/crypto/ccp/psp-dev.c \
     drivers/crypto/ccp/sp-pci.c
 
+# MastaG 0039/0041/0042 ports (7.2.7, applied last): reset every file they touch, so a
+# re-run starts them from pristine like the rest of the stack.
+MASTAG_LATE_PATCHES=(
+    "$HERE/0018-amdgpu-dm-rgba8888.patch"
+    "$HERE/0019-bc250-kfd-align-dword.patch"
+    "$HERE/0020-bc250-hdr10plus-vsif.patch"
+)
+case "$BASE" in
+    7.2.7|7.2.7-*)
+        mapfile -t MASTAG_LATE_FILES < <(sed -n 's#^+++ b/##p' "${MASTAG_LATE_PATCHES[@]}" | sort -u)
+        git --git-dir="$PARKED" --work-tree="$TREE" checkout -f -- "${MASTAG_LATE_FILES[@]}" ;;
+esac
+
 if [ "$WITH_AUDIO" = 1 ]; then
     if [ "$NO_TELEMETRY" = 1 ]; then
         step "skipping Cyan Skillfish telemetry+cache patch (--no-telemetry requested)"
@@ -761,6 +774,27 @@ else
         die "VCN ungate is PARTIALLY applied in the tree (marker present, patch -R does not match) — reverse it by hand or restore the tree before building"
     fi
 fi
+
+# MastaG linux-cachyos-bc250 0039 / 0041 / 0042, ported to Valve 7.2.7 and verified
+# on top of the whole stack above: RGBA8888 scanout (pink frozen screen after a late
+# display hotplug under KWin), per-process DWORD alignment mode for KFD/GFX VMIDs (only
+# for a process that asks: Kyty), HDR10+ dynamic metadata VSIF over DP (off unless a
+# connector blob or amdgpu.bc250_hdr10plus_vsif is set).
+case "$BASE" in
+    7.2.7|7.2.7-*)
+        step "MastaG 0039/0041/0042 ports (RGBA8888, DWORD alignment, HDR10+ VSIF)"
+        for p in "${MASTAG_LATE_PATCHES[@]}"; do
+            if patch -p1 -R --dry-run --fuzz=3 -s -f < "$p" >/dev/null 2>&1; then
+                echo "$(basename "$p") already applied"
+            elif patch -p1 --dry-run --fuzz=3 -s -f < "$p" >/dev/null 2>&1; then
+                patch -p1 --fuzz=3 -s < "$p"
+                echo "$(basename "$p") applied"
+            else
+                die "$(basename "$p") neither applies nor reverses cleanly — tree has drifted; inspect by hand"
+            fi
+        done ;;
+    *)  echo "note: MastaG 0039/0041/0042 ports are 7.2.7-only; skipped on $BASE" ;;
+esac
 
 if [ -z "$HDR_DIR" ]; then
 step "modules_prepare + config re-verify (runbook step 7)"

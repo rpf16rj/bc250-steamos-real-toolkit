@@ -1,0 +1,297 @@
+BC-250: per-process DWORD alignment mode (MastaG linux-cachyos-bc250 0041, 7.2.7)
+
+A buffer atomic at an address that is not a multiple of four halts its wave on the
+BC-250 under SH_MEM_CONFIG.ALIGNMENT_MODE UNALIGNED (no fault, the queue hangs until a
+reset). PS5 titles issue such atomics. A KFD process can ask for DWORD mode on its own
+VMIDs (SET_MEMORY_POLICY + KFD_PROC_FLAG_BC250_ALIGN_DWORD); a GFX VM can via
+AMDGPU_VM_OP_BC250_ALIGN. Nothing changes for a process that does not ask.
+amdgpu.bc250_kfd_align_dword (read-only) marks support. Applies to 7.2.7 as is.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index 6ba48e9d..feddf186 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -1315,6 +1315,47 @@ MODULE_PARM_DESC(bc250_vm_flush_stats,
+  *
+  * Returns 0 or a negative errno (see the uapi).
+  */
++/*
++ * BC-250: AMDGPU_VM_OP_BC250_ALIGN (include/uapi/drm/amdgpu_drm.h) on the VM's
++ * reserved GFX-hub VMID.
++ */
++static int amdgpu_vm_bc250_align(struct amdgpu_device *adev, struct amdgpu_vm *vm,
++				 u32 flags, u64 *out)
++{
++	struct amdgpu_vmid_mgr *id_mgr = &adev->vm_manager.id_mgr[AMDGPU_GFXHUB(0)];
++	unsigned int vmid = 0;
++	int r;
++
++	*out = 0;
++	if (flags & ~(AMDGPU_VM_BC250_ALIGN_DWORD | AMDGPU_VM_BC250_ALIGN_PROBE))
++		return -EINVAL;
++	if (flags & AMDGPU_VM_BC250_ALIGN_PROBE)
++		return amdgpu_bc250_gfx_vmid_align(adev, 0, false);
++
++	mutex_lock(&id_mgr->lock);
++	if (vm->reserved_vmid[AMDGPU_GFXHUB(0)])
++		vmid = vm->reserved_vmid[AMDGPU_GFXHUB(0)] - id_mgr->ids;
++	mutex_unlock(&id_mgr->lock);
++	if (!vmid)
++		return -EINVAL;
++
++	r = amdgpu_bc250_gfx_vmid_align(adev, vmid, flags & AMDGPU_VM_BC250_ALIGN_DWORD);
++	if (r)
++		return r;
++	vm->bc250_align_vmid = (flags & AMDGPU_VM_BC250_ALIGN_DWORD) ? vmid : 0;
++	*out = vmid;
++	return 0;
++}
++
++/* Before the reserved VMID goes back to the pool: UNALIGNED again. */
++static void amdgpu_vm_bc250_align_drop(struct amdgpu_device *adev, struct amdgpu_vm *vm)
++{
++	if (vm->bc250_align_vmid) {
++		amdgpu_bc250_gfx_vmid_align(adev, vm->bc250_align_vmid, false);
++		vm->bc250_align_vmid = 0;
++	}
++}
++
+ int amdgpu_vm_bc250_flush(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 			  u32 flags, u64 *out)
+ {
+@@ -3405,6 +3446,7 @@ void amdgpu_vm_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
+ 
+ 	dma_fence_put(vm->last_update);
+ 
++	amdgpu_vm_bc250_align_drop(adev, vm);
+ 	for (i = 0; i < AMDGPU_MAX_VMHUBS; i++) {
+ 		amdgpu_vmid_free_reserved(adev, vm, i);
+ 	}
+@@ -3505,6 +3547,13 @@ int amdgpu_vm_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
+ 		args->out.flags = out;
+ 		return r;
+ 	}
++	if (args->in.op == AMDGPU_VM_OP_BC250_ALIGN) {
++		u64 out;
++		int r = amdgpu_vm_bc250_align(adev, vm, args->in.flags, &out);
++
++		args->out.flags = out;
++		return r;
++	}
+ 
+ 	/* No valid flags defined yet */
+ 	if (args->in.flags)
+@@ -3515,6 +3564,7 @@ int amdgpu_vm_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
+ 		/* We only have requirement to reserve vmid from gfxhub */
+ 		return amdgpu_vmid_alloc_reserved(adev, vm, AMDGPU_GFXHUB(0));
+ 	case AMDGPU_VM_OP_UNRESERVE_VMID:
++		amdgpu_vm_bc250_align_drop(adev, vm);
+ 		amdgpu_vmid_free_reserved(adev, vm, AMDGPU_GFXHUB(0));
+ 		break;
+ 	default:
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+index 036b289e..d356d518 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+@@ -502,6 +502,8 @@ struct amdgpu_vm {
+ 	 * entity run in order. What AMDGPU_VM_OP_BC250_FLUSH waits for. Only
+ 	 * changes under the root PD reservation. */
+ 	struct dma_fence	*bc250_last_pt[2];
++	/* BC-250: the reserved GFX-hub VMID AMDGPU_VM_OP_BC250_ALIGN set to DWORD, 0 for none */
++	unsigned int		bc250_align_vmid;
+ 
+ 	/* Memory partition number, -1 means any partition */
+ 	int8_t			mem_id;
+@@ -515,6 +517,8 @@ struct amdgpu_vm_manager {
+ 	struct amdgpu_vmid_mgr			id_mgr[AMDGPU_MAX_VMHUBS];
+ 	unsigned int				first_kfd_vmid;
+ 	bool					concurrent_flush;
++	/* BC-250: GFX-hub VMIDs whose SH_MEM_CONFIG alignment mode is DWORD (AMDGPU_VM_OP_BC250_ALIGN) */
++	u32					bc250_align_vmids;
+ 
+ 	uint64_t				max_pfn;
+ 	uint32_t				max_level;
+@@ -798,4 +802,6 @@ void amdgpu_vm_print_task_info(struct amdgpu_device *adev,
+ #define amdgpu_vm_bo_va_for_each_invalid_mapping(bo_va, mapping) \
+ 		list_for_each_entry(mapping, &(bo_va)->invalids, list)
+ 
++int amdgpu_bc250_gfx_vmid_align(struct amdgpu_device *adev, unsigned int vmid, bool dword);
++
+ #endif
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+index 3ce32ac9..4804c337 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -25,6 +25,7 @@
+ #include <linux/kernel.h>
+ #include <linux/firmware.h>
+ #include <linux/module.h>
++#include <linux/pm_runtime.h>
+ #include <linux/pci.h>
+ #include "amdgpu.h"
+ #include "amdgpu_gfx.h"
+@@ -67,6 +68,52 @@ static bool bc250_two_gfx_queues(struct amdgpu_device *adev)
+ {
+ 	return bc250_gfx_queues >= 2 && amdgpu_async_gfx_ring && adev->pdev->device == BC250_PCI_DEVICE_ID_GFX;
+ }
++/*
++ * BC-250, AMDGPU_VM_OP_BC250_ALIGN: SH_MEM_CONFIG.ALIGNMENT_MODE of one GFX-hub
++ * VMID, DWORD or amdgpu's UNALIGNED. The VMIDs set to DWORD are kept in
++ * vm_manager.bc250_align_vmids, which constants_init applies again at init,
++ * resume and after a reset. vmid 0 only reports whether this is the BC-250.
++ */
++int amdgpu_bc250_gfx_vmid_align(struct amdgpu_device *adev, unsigned int vmid, bool dword)
++{
++	struct device *dev = adev_to_drm(adev)->dev;
++	u32 mode = dword ? SH_MEM_ALIGNMENT_MODE_DWORD : SH_MEM_ALIGNMENT_MODE_UNALIGNED;
++	int r;
++
++	if (adev->pdev->device != BC250_PCI_DEVICE_ID_GFX)
++		return -EOPNOTSUPP;
++	if (!vmid)
++		return 0;
++	if (vmid >= adev->vm_manager.id_mgr[AMDGPU_GFXHUB(0)].num_ids)
++		return -EINVAL;
++
++	mutex_lock(&adev->srbm_mutex);
++	if (dword)
++		adev->vm_manager.bc250_align_vmids |= BIT(vmid);
++	else
++		adev->vm_manager.bc250_align_vmids &= ~BIT(vmid);
++	mutex_unlock(&adev->srbm_mutex);
++
++	/* Suspended: the resume's constants_init writes it. */
++	r = pm_runtime_get_if_active(dev);
++	if (r <= 0)
++		return 0;
++	if (!amdgpu_in_reset(adev)) {
++		amdgpu_gfx_off_ctrl(adev, false);
++		mutex_lock(&adev->srbm_mutex);
++		nv_grbm_select(adev, 0, 0, 0, vmid);
++		WREG32_SOC15(GC, 0, mmSH_MEM_CONFIG,
++			     (RREG32_SOC15(GC, 0, mmSH_MEM_CONFIG) & ~SH_MEM_CONFIG__ALIGNMENT_MODE_MASK) |
++			     (mode << SH_MEM_CONFIG__ALIGNMENT_MODE__SHIFT));
++		nv_grbm_select(adev, 0, 0, 0, 0);
++		mutex_unlock(&adev->srbm_mutex);
++		amdgpu_gfx_off_ctrl(adev, true);
++	}
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++	return 0;
++}
++
+ #define GFX10_MEC_HPD_SIZE	2048
+ 
+ #define F32_CE_PROGRAM_RAM_SIZE		65536
+@@ -5379,8 +5426,11 @@ static void gfx_v10_0_constants_init(struct amdgpu_device *adev)
+ 	mutex_lock(&adev->srbm_mutex);
+ 	for (i = 0; i < adev->vm_manager.id_mgr[AMDGPU_GFXHUB(0)].num_ids; i++) {
+ 		nv_grbm_select(adev, 0, 0, 0, i);
+-		/* CP and shaders */
+-		WREG32_SOC15(GC, 0, mmSH_MEM_CONFIG, DEFAULT_SH_MEM_CONFIG);
++		/* CP and shaders; BC-250: DWORD where AMDGPU_VM_OP_BC250_ALIGN asked for it */
++		WREG32_SOC15(GC, 0, mmSH_MEM_CONFIG,
++			     (adev->vm_manager.bc250_align_vmids & BIT(i)) ?
++			     (DEFAULT_SH_MEM_CONFIG & ~SH_MEM_CONFIG__ALIGNMENT_MODE_MASK) :
++			     DEFAULT_SH_MEM_CONFIG);
+ 		if (i != 0) {
+ 			tmp = REG_SET_FIELD(0, SH_MEM_BASES, PRIVATE_BASE,
+ 				(adev->gmc.private_aperture_start >> 48));
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
+index af2f5bbc..07f8222f 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.c
+@@ -2892,7 +2892,8 @@ static bool set_cache_memory_policy(struct device_queue_manager *dqm,
+ 			alternate_aperture_size,
+ 			misc_process_properties);
+ 
+-	if (retval)
++	/* The asic ops return true on success: program a VMID the process already holds then, not on failure. */
++	if (!retval)
+ 		goto out;
+ 
+ 	if ((dqm->sched_policy == KFD_SCHED_POLICY_NO_HWS) && (qpd->vmid != 0))
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager_v10.c b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager_v10.c
+index ba6e3d74..71922862 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager_v10.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager_v10.c
+@@ -22,6 +22,7 @@
+  *
+  */
+ 
++#include <linux/moduleparam.h>
+ #include "kfd_device_queue_manager.h"
+ #include "navi10_enum.h"
+ #include "gc/gc_10_1_0_offset.h"
+@@ -65,8 +66,13 @@ static bool set_cache_memory_policy_v10(struct device_queue_manager *dqm,
+ 				   uint64_t alternate_aperture_size,
+ 				   u32 misc_process_properties)
+ {
+-	qpd->sh_mem_config = (SH_MEM_ALIGNMENT_MODE_UNALIGNED <<
+-			      SH_MEM_CONFIG__ALIGNMENT_MODE__SHIFT) |
++	/* KFD_PROC_FLAG_BC250_ALIGN_DWORD: the process asks for DWORD alignment on its own VMID. Kept in
++	 * qpd, so every VMID assignment (no HWS) and every runlist map (HWS) loads it again.
++	 */
++	u32 align = (misc_process_properties & KFD_PROC_FLAG_BC250_ALIGN_DWORD) ?
++		    SH_MEM_ALIGNMENT_MODE_DWORD : SH_MEM_ALIGNMENT_MODE_UNALIGNED;
++
++	qpd->sh_mem_config = (align << SH_MEM_CONFIG__ALIGNMENT_MODE__SHIFT) |
+ 			      (3 << SH_MEM_CONFIG__INITIAL_INST_PREFETCH__SHIFT);
+ 	qpd->sh_mem_ape1_limit = 0;
+ 	qpd->sh_mem_ape1_base = 0;
+@@ -76,6 +82,12 @@ static bool set_cache_memory_policy_v10(struct device_queue_manager *dqm,
+ 	return true;
+ }
+ 
++/* Read-only marker: this kernel honours KFD_PROC_FLAG_BC250_ALIGN_DWORD in SET_MEMORY_POLICY. */
++static bool bc250_kfd_align_dword = true;
++module_param(bc250_kfd_align_dword, bool, 0444);
++MODULE_PARM_DESC(bc250_kfd_align_dword,
++		 "BC-250: KFD processes may ask for DWORD alignment mode on their VMID (KFD_PROC_FLAG_BC250_ALIGN_DWORD; read-only)");
++
+ static int update_qpd_v10(struct device_queue_manager *dqm,
+ 			 struct qcm_process_device *qpd)
+ {
+diff --git a/include/uapi/drm/amdgpu_drm.h b/include/uapi/drm/amdgpu_drm.h
+index f1609965..0f7ced77 100644
+--- a/include/uapi/drm/amdgpu_drm.h
++++ b/include/uapi/drm/amdgpu_drm.h
+@@ -618,6 +618,23 @@ struct drm_amdgpu_userq_wait {
+ #define AMDGPU_VM_BC250_FLUSH_TIMEOUT_SHIFT	16
+ #define AMDGPU_VM_BC250_FLUSH_OUT_CREDITED	(1ULL << 62)
+ #define AMDGPU_VM_BC250_FLUSH_OUT_WAITED	(1ULL << 63)
++/*
++ * BC-250: SH_MEM_CONFIG.ALIGNMENT_MODE of this VM's reserved GFX-hub VMID
++ * (AMDGPU_VM_OP_RESERVE_VMID first). With AMDGPU_VM_BC250_ALIGN_DWORD the
++ * hardware aligns an unaligned access down to the dword (amdgpu's default is
++ * UNALIGNED, where a buffer atomic at an address that is not a multiple of four
++ * halts its wave); without it UNALIGNED is put back. amdgpu keeps the setting
++ * across GPU resets and resume until the VMID is unreserved or the VM closes,
++ * which put UNALIGNED back. KFD processes ask for theirs through
++ * SET_MEMORY_POLICY (KFD_PROC_FLAG_BC250_ALIGN_DWORD).
++ *
++ * out.flags: the VMID. -EINVAL without a reserved VMID, -EOPNOTSUPP on another
++ * device. AMDGPU_VM_BC250_ALIGN_PROBE does nothing and reports whether it is
++ * there.
++ */
++#define AMDGPU_VM_OP_BC250_ALIGN		0xbc26
++#define AMDGPU_VM_BC250_ALIGN_DWORD		(1 << 0)
++#define AMDGPU_VM_BC250_ALIGN_PROBE		(1 << 2)
+ 
+ struct drm_amdgpu_vm_in {
+ 	/** AMDGPU_VM_OP_* */
+diff --git a/include/uapi/linux/kfd_ioctl.h b/include/uapi/linux/kfd_ioctl.h
+index 9584b5aa..db0b7f1c 100644
+--- a/include/uapi/linux/kfd_ioctl.h
++++ b/include/uapi/linux/kfd_ioctl.h
+@@ -160,6 +160,10 @@ struct kfd_dbg_device_info_entry {
+ 
+ /* Misc. per process flags */
+ #define KFD_PROC_FLAG_MFMA_HIGH_PRECISION (1 << 0)
++/* BC-250 (gfx10): SH_MEM_CONFIG.ALIGNMENT_MODE = DWORD for this process's VMID instead of UNALIGNED.
++ * Supported when /sys/module/amdgpu/parameters/bc250_kfd_align_dword exists (older kernels ignore the flag).
++ */
++#define KFD_PROC_FLAG_BC250_ALIGN_DWORD (1u << 31)
+ 
+ struct kfd_ioctl_set_memory_policy_args {
+ 	__u64 alternate_aperture_base;	/* to KFD */
