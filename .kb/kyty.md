@@ -208,8 +208,11 @@ the shader-side s_memrealtime, which cannot be offset. The in-game Sleep menu it
 - Every Kyty build runs in the existing podman container **`kyty-build`** (Ubuntu 24.04,
   `~/src` mounted at `/src`; clang 18, Qt 6.10.3 in `/opt/Qt`, wine64-tools for the HLX
   helper). Never create another container, and never build on GitHub.
+- **Before every fork build, merge MastaG's latest `bc250` into `bc250-toolkit`** (user rule,
+  2026-12-10): `toolkit-release.sh build` does it first (`sync`: fetch, merge, push the fork;
+  a conflict stops the build).
 - Script: `~/src/KytyPS5-Native/toolkit-release.sh` (in the fork, branch `bc250-toolkit`):
-  `all` (build + hlx + appimage) → `test-install` (into `~/Applications/kytyps5-native`, the
+  `all` (sync + build + hlx + appimage) → `test-install` (into `~/Applications/kytyps5-native`, the
   previous AppImage is backed up) → the user tests on the board → `publish` (gh release
   `bc250-toolkit-<date>-<sha>` on rpf16rj/KytyPS5-Native with RELEASE-NOTES-toolkit.md;
   refuses -dirty builds and unpushed commits). Output: `_Build-release/`.
