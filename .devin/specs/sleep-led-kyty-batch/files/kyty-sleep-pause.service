@@ -1,0 +1,13 @@
+[Unit]
+Description=Pause KytyPS5-Native across a sleep (GPU work settles first; PS5 registers are back before it runs again)
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'if pkill -STOP -x kyty_emulator; then echo "kyty_emulator paused for the sleep"; sleep 1; fi; exit 0'
+ExecStop=/bin/sh -c 'pgrep -x kyty_emulator >/dev/null || exit 0; sleep 2; pkill -CONT -x kyty_emulator; echo "kyty_emulator running again"'
+
+[Install]
+WantedBy=sleep.target

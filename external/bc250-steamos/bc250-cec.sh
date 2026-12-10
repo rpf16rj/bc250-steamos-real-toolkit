@@ -84,6 +84,11 @@ STANDBY_HELPER="/var/lib/bc250-control/helper/bc250-cec-poweroff-standby"
 # reinstall. Root helpers get the absolute path baked in at install.
 AMP_CONF="$HOME/.config/bc250-cec.conf"
 SLEEP_HOOK="/etc/systemd/system-sleep/bc250-cec-amp.sh"
+# The hook in system-sleep only runs when systemd-sleep does the sleep. BC-250 Sleep
+# (superkeka/bc250-sleep) enters S3 itself, so the hook is also driven by a unit bound
+# to sleep.target (reached by every suspend/hibernate path). When the unit is enabled the
+# hook ignores systemd-sleep's call, so it never runs twice.
+SLEEP_UNIT="/etc/systemd/system/bc250-cec-amp-sleep.service"
 UPDATE_PERSIST_SH="$SCRIPT_DIR/bc250-update-persistence.sh"
 STORAGE_SH="$SCRIPT_DIR/bc250-storage.sh"
 
@@ -1022,11 +1027,28 @@ cmd_amp_sleep() {
 # console suspend/resume. Runs as root from systemd-sleep; the TV side is
 # cecd's job (wake_tv/suspend_tv). Toggles: bc250-cec.sh amp-follow
 # suspend|resume -- this hook is inert while both are off.
+# Driven by bc250-cec-amp-sleep.service (BC250_CEC_UNIT=1) when that unit is enabled.
+if [ -z "${BC250_CEC_UNIT:-}" ] && systemctl is-enabled -q bc250-cec-amp-sleep.service 2>/dev/null; then
+    exit 0
+fi
 dev=/dev/cec0
 flag() { grep -qx "$1=1" "$conf" 2>/dev/null; }
+# Steam's own HDMI-CEC toggles (Settings > Display) decide too: the receiver
+# goes to standby only while "standby TV on suspend" is on and is woken only
+# while "wake TV on resume" is on. cecd's merged config.d, last file wins --
+# the same values cecd itself acts on for the TV.
+cecd_flag() {
+    local f v last=false
+    for f in "$(dirname "$conf")"/cecd/config.d/*.toml; do
+        [ -f "$f" ] || continue
+        v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([a-z]*\).*/\1/p" "$f" | tail -1)
+        [ -n "$v" ] && last=$v
+    done
+    [ "$last" = true ]
+}
 case "$1" in
 pre)
-    flag amp_suspend || exit 0
+    flag amp_suspend && cecd_flag suspend_tv || exit 0
     [ -e "$dev" ] || exit 0
     # polite: if another device is playing through the receiver, leave it on
     own=$(cec-ctl -d "$dev" 2>/dev/null | sed -n 's/.*Physical Address *: *//p' | head -1)
@@ -1036,7 +1058,7 @@ pre)
     cec-ctl -s -d "$dev" --to 5 --standby || true
     ;;
 post)
-    flag amp_resume || exit 0
+    flag amp_resume && cecd_flag wake_tv || exit 0
     # Backgrounded: the DP link (and /dev/cec0 behind a receiver's standby
     # passthrough) can take seconds to renegotiate after resume, and a
     # sleep hook must not block resume while we retry.
@@ -1058,17 +1080,42 @@ exit 0
 EOF
             } | sudo tee "$SLEEP_HOOK" >/dev/null
             sudo chmod +x "$SLEEP_HOOK"
+            # KillMode=process: the post step backgrounds its retry loop, which must
+            # outlive ExecStop.
+            sudo tee "$SLEEP_UNIT" >/dev/null << EOF
+[Unit]
+Description=BC-250 CEC: receiver follows suspend/resume (any sleep path)
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=BC250_CEC_UNIT=1
+ExecStart=$SLEEP_HOOK pre suspend
+ExecStop=$SLEEP_HOOK post suspend
+KillMode=process
+
+[Install]
+WantedBy=sleep.target
+EOF
+            sudo systemctl daemon-reload
+            sudo systemctl enable "$(basename "$SLEEP_UNIT")" >/dev/null 2>&1 \
+                || warn "Could not enable $(basename "$SLEEP_UNIT") -- only systemd-sleep runs the hook"
             log "Installed. Acts on the 'suspend' / 'resume' follows (both currently:"
             log "suspend=$(amp_conf_get amp_suspend 0) resume=$(amp_conf_get amp_resume 0) -- flip with: $0 amp-follow suspend|resume)"
             ;;
         remove)
             require_user
             log "Removing $SLEEP_HOOK (sudo)..."
-            sudo rm -f "$SLEEP_HOOK"
+            sudo systemctl disable "$(basename "$SLEEP_UNIT")" >/dev/null 2>&1 || true
+            sudo rm -f "$SLEEP_HOOK" "$SLEEP_UNIT"
+            sudo systemctl daemon-reload
             log "Removed."
             ;;
         status)
             echo "  hook file: $SLEEP_HOOK $([[ -f "$SLEEP_HOOK" ]] && echo present || echo absent)"
+            echo "  sleep unit: $(systemctl is-enabled "$(basename "$SLEEP_UNIT")" 2>/dev/null || echo absent)"
             ;;
         *) die "usage: $0 amp-sleep {install|remove|status}" ;;
     esac

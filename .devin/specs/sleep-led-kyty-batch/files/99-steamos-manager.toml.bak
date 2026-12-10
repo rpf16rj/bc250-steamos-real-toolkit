@@ -1,0 +1,4 @@
+wake_tv = false
+suspend_tv = true
+uinput = true
+allow_standby = false

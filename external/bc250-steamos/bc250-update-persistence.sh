@@ -77,6 +77,8 @@ EOF
             cec)
                 cat << EOF
 /etc/systemd/system-sleep/bc250-cec-amp.sh
+/etc/systemd/system/bc250-cec-amp-sleep.service
+/etc/systemd/system/sleep.target.wants/bc250-cec-amp-sleep.service
 /etc/systemd/system/bc250-cec-poweroff-standby.service
 /etc/systemd/system/multi-user.target.wants/bc250-cec-poweroff-standby.service
 $STORAGE_UNIT

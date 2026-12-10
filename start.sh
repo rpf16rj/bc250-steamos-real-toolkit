@@ -5812,6 +5812,21 @@ install_cec_retrain() {
     echo ""
 
     if cec_retrain_installed; then
+        # Already installed: bring the daemon/keymap scripts up to the toolkit's
+        # copy when they differ (fixes reach existing installs), keep the config.
+        local cur_src="$FIXES_REPO_DIR/$CEC_RETRAIN_DIR_NAME" f changed=0
+        for f in bc250-cec-daemon.sh bc250-cec-keymap.sh; do
+            [[ -f "$cur_src/$f" ]] && ! cmp -s "$cur_src/$f" "/usr/lib/bc250-cec/$f" && changed=1
+        done
+        if (( changed )); then
+            local was=0; is_steamos && { was=1; steamos-readonly disable || { print_error "Could not disable read-only mode."; return 1; }; }
+            for f in bc250-cec-daemon.sh bc250-cec-keymap.sh; do
+                install -Dm755 "$cur_src/$f" "/usr/lib/bc250-cec/$f" || print_error "Failed to update $f."
+            done
+            (( was )) && steamos-readonly enable || true
+            systemctl restart bc250-cec.service 2>/dev/null || true
+            print_success "Daemon updated to the toolkit's version and restarted."
+        fi
         print_info "Already installed. Config: /etc/bc250-cec.conf — logs: journalctl -u bc250-cec -f"
         return 0
     fi

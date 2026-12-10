@@ -1,0 +1,5 @@
+# Written by bc250-cec.sh -- overrides Steam UI CEC toggles.
+# Sorts after 99-steamos-manager.toml so these values win.
+# Delete this file (or run 'bc250-cec.sh clear-overrides') to give
+# control back to Steam's Settings UI.
+suspend_tv = true
