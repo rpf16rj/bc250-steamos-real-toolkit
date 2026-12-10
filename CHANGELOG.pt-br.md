@@ -7,6 +7,23 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
+## Não lançado
+
+- **KytyPS5-Native: ksoftirqd acima das threads de tempo real do jogo**
+  (`bc250-ksoftirqd-rt.service`, do bc250-fixes 1-5 da MastaG). O Kyty roda as
+  threads do jogo em prioridade de tempo real; as threads de softirq do kernel
+  esperavam atrás delas e as atualizações de memória da GPU terminavam
+  atrasadas ("live VM flush failed", exit 65/70). Oferecido no Install do Kyty
+  (rode de novo numa instalação existente; o download é pulado), removido no
+  Revert do Kyty e mostrado no Status do Kyty.
+- **KytyPS5-Native: os arquivos de env por jogo ficam no padrão do MastaG.** O
+  Install do Kyty e o "Sync PS5 games to Steam" agora gravam só
+  `KYTY_HLX_PROTON` (o caminho do `proton-cachyos-native-bc250` no SteamOS; o
+  Kyty só procura em `/usr/share/steam`, que é somente leitura).
+  `RADV_DIRECTMESH=1` não é mais adicionado: o caminho de GPU nativa do Kyty
+  roda os shaders do jogo sem o Mesa, então ali ele não tinha efeito. As
+  linhas que já estão nos seus arquivos de env não são mexidas.
+
 ## v1.14.0 — 2026-12-06
 
 **KytyPS5-Native — jogos de mundo aberto com streaming (GTA VI) agora estáveis:**

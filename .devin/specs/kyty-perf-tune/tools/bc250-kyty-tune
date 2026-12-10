@@ -1,0 +1,145 @@
+#!/bin/bash
+# bc250-kyty-tune: kernel/memory settings for KytyPS5-Native, applied only while kyty_emulator
+# runs and restored when it exits. Spec: .devin/specs/kyty-perf-tune/spec.md
+#   bc250-kyty-tune watch     (the service: apply on start, restore on exit)
+#   bc250-kyty-tune apply|restore|status
+#   sudo ./bc250-kyty-tune install|remove   (from the tools/ folder)
+set -u
+
+CONF=/etc/bc250-kyty-tune.conf
+STATE=/run/bc250-kyty-tune
+SAVED=$STATE/saved
+BIN=/etc/bc250/bc250-kyty-tune
+UNIT=/etc/systemd/system/bc250-kyty-tune.service
+THP=/sys/kernel/mm/transparent_hugepage
+AMDGPU=/sys/module/amdgpu/parameters
+
+SWAPPINESS=1 THP_SHMEM=1 THP_DEFRAG=1 CPU_GOV=1 IRQ_PIN=1 GPU_HUGE_FAULT=0 COMPACT=1
+# shellcheck source=/dev/null
+[[ -r $CONF ]] && . "$CONF"
+
+log() { echo "bc250-kyty-tune: $*"; }
+
+# set <file> <value>: save the file's current value once, then write the new one.
+set_val() {
+    local f=$1 v=$2 cur
+    [[ -w $f ]] || { log "skip $f (not writable)"; return 0; }
+    cur=$(<"$f")
+    # sysfs choice lists show the active one as [x]
+    [[ $cur == *\[*\]* ]] && cur=${cur#*\[} && cur=${cur%%\]*}
+    grep -q "^$f " "$SAVED" 2>/dev/null || printf '%s %s\n' "$f" "$cur" >> "$SAVED"
+    echo "$v" > "$f" 2>/dev/null || log "failed: $f = $v"
+}
+
+amdgpu_irqs() { grep -E '^ *[0-9]+:.* amdgpu$' /proc/interrupts | cut -d: -f1 | tr -d ' '; }
+
+apply() {
+    # re-read the conf at every game start, so edits apply without restarting the service
+    # shellcheck source=/dev/null
+    [[ -r $CONF ]] && . "$CONF"
+    mkdir -p "$STATE"
+    [[ -s $SAVED ]] && { log "already applied"; return 0; }
+    : > "$SAVED"
+    (( SWAPPINESS )) && set_val /proc/sys/vm/swappiness 10
+    (( THP_SHMEM )) && set_val $THP/shmem_enabled within_size
+    if (( THP_DEFRAG )); then
+        set_val $THP/defrag defer+madvise
+        set_val $THP/khugepaged/pages_to_scan 16384
+        set_val $THP/khugepaged/scan_sleep_millisecs 1000
+    fi
+    if (( CPU_GOV )); then
+        local g
+        for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do set_val "$g" performance; done
+    fi
+    if (( IRQ_PIN )); then
+        local i
+        for i in $(amdgpu_irqs); do set_val /proc/irq/$i/smp_affinity_list 13-15; done
+    fi
+    (( GPU_HUGE_FAULT )) && set_val $AMDGPU/bc250_huge_fault Y
+    if (( COMPACT )); then
+        # more free 2 MiB blocks for TTM's pool (huge_fault "pages not contiguous" misses)
+        set_val /proc/sys/vm/compaction_proactiveness 60
+        echo 1 > /proc/sys/vm/compact_memory 2>/dev/null
+    fi
+    log "applied: $(awk '{print $1}' "$SAVED" | xargs -n1 basename | tr '\n' ' ')"
+}
+
+restore() {
+    [[ -s $SAVED ]] || return 0
+    local f v
+    while read -r f v; do echo "$v" > "$f" 2>/dev/null || log "restore failed: $f"; done < "$SAVED"
+    rm -f "$SAVED"
+    log "restored"
+}
+
+running() { pgrep -x kyty_emulator >/dev/null; }
+
+watch() {
+    trap 'restore; exit 0' TERM INT
+    restore   # leftovers of a crash
+    while :; do
+        if running; then [[ -s $SAVED ]] || apply
+        else [[ -s $SAVED ]] && restore
+        fi
+        sleep 2 & wait $!
+    done
+}
+
+status() {
+    echo "conf: SWAPPINESS=$SWAPPINESS THP_SHMEM=$THP_SHMEM THP_DEFRAG=$THP_DEFRAG CPU_GOV=$CPU_GOV IRQ_PIN=$IRQ_PIN GPU_HUGE_FAULT=$GPU_HUGE_FAULT COMPACT=$COMPACT"
+    echo "kyty running: $(running && echo yes || echo no); applied: $([[ -s $SAVED ]] && echo yes || echo no)"
+    echo "swappiness=$(</proc/sys/vm/swappiness) shmem=$(<$THP/shmem_enabled) defrag=$(<$THP/defrag)"
+    echo "khugepaged pages=$(<$THP/khugepaged/pages_to_scan) sleep=$(<$THP/khugepaged/scan_sleep_millisecs)"
+    echo "compaction_proactiveness=$(</proc/sys/vm/compaction_proactiveness)"
+    echo "governor=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null)"
+    local i; for i in $(amdgpu_irqs); do echo "amdgpu irq $i -> $(</proc/irq/$i/smp_affinity_list)"; done
+    echo "huge_fault=$(<$AMDGPU/bc250_huge_fault) hits=$(<$AMDGPU/bc250_huge_fault_hits) misses=$(<$AMDGPU/bc250_huge_fault_misses) why=$(<$AMDGPU/bc250_huge_fault_why)"
+    local p; p=$(pgrep -x kyty_emulator | head -1)
+    [[ -n $p ]] && grep -E '^(Rss|AnonHugePages|ShmemPmdMapped|FilePmdMapped|SwapPss):' /proc/$p/smaps_rollup 2>/dev/null
+    grep -E '^(AnonHugePages|ShmemHugePages|ShmemPmdMapped|SwapCached):' /proc/meminfo
+}
+
+install() {
+    [[ $EUID -eq 0 ]] || { echo "run with sudo"; exit 1; }
+    mkdir -p /etc/bc250
+    cp "$0" "$BIN" && chmod 755 "$BIN"
+    [[ -e $CONF ]] || cat > "$CONF" <<'EOF'
+# bc250-kyty-tune: 1 = on while kyty_emulator runs, 0 = off. Changes apply at the next game start.
+SWAPPINESS=1     # vm.swappiness 10: keep the game's memory in RAM, drop page cache first
+THP_SHMEM=1      # 2 MiB pages for Kyty's memfd guest memory (shmem_enabled=within_size)
+THP_DEFRAG=1     # background compaction + faster khugepaged for anonymous huge pages
+CPU_GOV=1        # CPU governor performance
+IRQ_PIN=1        # amdgpu interrupt on CPUs 13-15 (Kyty's own, away from the title's 0-12)
+GPU_HUGE_FAULT=0 # amdgpu bc250_huge_fault (experimental): 2 MiB CPU mappings of GPU blocks
+COMPACT=1        # compact memory at game start + proactiveness 60 (more 2 MiB blocks for the GPU)
+EOF
+    cat > "$UNIT" <<EOF
+[Unit]
+Description=BC-250 kernel/memory tuning while KytyPS5-Native runs (restored on exit)
+
+[Service]
+Type=simple
+ExecStart=$BIN watch
+ExecStopPost=$BIN restore
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload && systemctl enable --now bc250-kyty-tune.service
+    log "installed ($CONF)"
+}
+
+remove() {
+    [[ $EUID -eq 0 ]] || { echo "run with sudo"; exit 1; }
+    systemctl disable --now bc250-kyty-tune.service 2>/dev/null
+    rm -f "$UNIT" "$BIN"
+    systemctl daemon-reload
+    log "removed (kept $CONF)"
+}
+
+case ${1:-status} in
+    watch) watch ;; apply) apply ;; restore) restore ;; status) status ;;
+    install) install ;; remove) remove ;;
+    *) echo "usage: $0 watch|apply|restore|status|install|remove"; exit 2 ;;
+esac

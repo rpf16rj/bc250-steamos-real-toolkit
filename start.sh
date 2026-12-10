@@ -7509,6 +7509,7 @@ KYTY_HELPER_SVC="kyty-lodhw.service"
 KYTY_TTM_PAGES=3670016                     # 14 GiB GTT
 KYTY_AMDGPU_PARAMS="amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_enable=0"
 KYTY_CMDLINE_STATE="/var/lib/bc250/kyty-cmdline.prev"
+KYTY_SOFTIRQ_UNIT="/etc/systemd/system/bc250-ksoftirqd-rt.service"
 LICHII_REPO="lethevimlet/lichii-bc250"
 LICHII_DIR="${REAL_HOME}/Applications/lichii-bc250"
 LICHII_INSTALL_URL="https://raw.githubusercontent.com/${LICHII_REPO}/main/tools/bc250/bc250-install.sh"
@@ -7659,6 +7660,10 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
     runuser -u "$REAL_USER" -- mkdir -p "$REAL_HOME/Games/PS5"
     kyty_user_copy "$img"
     kyty_game_env_defaults "$img"
+    if confirm "Run ksoftirqd above the game's real-time threads (fewer live VM flush timeouts / exit 65/70)?"; then
+        kyty_softirq_apply && print_success "ksoftirqd: $(kyty_softirq_state) (bc250-ksoftirqd-rt.service)." || \
+            print_error "bc250-ksoftirqd-rt.service failed — check: journalctl -u bc250-ksoftirqd-rt"
+    fi
 
     print_success "KytyPS5-Native ${tag} installed. REBOOT (kernel params + render group)."
     print_info "Put each game in its own folder under ~/Games/PS5, then use 'Sync PS5 games to Steam'."
@@ -7687,6 +7692,42 @@ kyty_sync_shortcuts() {
     kyty_game_env_defaults "$img" "$dir"
 }
 
+# MastaG bc250-fixes 1-5: Kyty runs game threads at real-time priority and
+# ksoftirqd (normal priority) waits behind them, so GPU page-table updates finish
+# late (live VM flush timeouts, exit 65/70). FIFO 99 puts softirqs above them.
+kyty_softirq_installed() {
+    [[ -f "$KYTY_SOFTIRQ_UNIT" ]] && systemctl is-enabled --quiet "${KYTY_SOFTIRQ_UNIT##*/}" 2>/dev/null
+}
+
+kyty_softirq_apply() {
+    cat > "$KYTY_SOFTIRQ_UNIT" <<'EOF'
+[Unit]
+Description=ksoftirqd above real-time game threads (FIFO 99), so GPU fences signal in time
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for p in $(pgrep -x "ksoftirqd/[0-9]+"); do chrt -f -p 99 "$p"; done'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "${KYTY_SOFTIRQ_UNIT##*/}" >/dev/null 2>&1 && systemctl restart "${KYTY_SOFTIRQ_UNIT##*/}"
+}
+
+kyty_softirq_revert() {
+    [[ -f "$KYTY_SOFTIRQ_UNIT" ]] || return 0
+    systemctl disable --now "${KYTY_SOFTIRQ_UNIT##*/}" 2>/dev/null || true
+    rm -f "$KYTY_SOFTIRQ_UNIT"
+    systemctl daemon-reload
+}
+
+kyty_softirq_state() {
+    local c; c=$(ps -o cls=,rtprio= -C ksoftirqd/0 2>/dev/null | awk '{print $1, $2; exit}')
+    [[ "$c" == "FF 99" ]] && echo "FIFO 99" || echo "normal (${c:-?})"
+}
+
 # The Proton upstream's HLX (Helix FSR4/DLSS) helper should use. Upstream only
 # looks at the CachyOS package path (/usr/share/steam/...) or Steam's
 # "Proton 11.0"; the toolkit installs proton-cachyos-native-bc250 per user.
@@ -7710,8 +7751,10 @@ kyty_user_copy() {
 
 # Per-game env file (~/.config/KytyPS5-Native/env/<title id>). Steam launch
 # options can't carry env vars: kytyps5-run.sh re-execs through systemd-run,
-# which passes only HOME and DISPLAY, then reads this file. Only keys that are
-# missing are appended — a user edit (e.g. RADV_DIRECTMESH=0) is kept.
+# which passes only HOME and DISPLAY, then reads this file. Only the SteamOS
+# adaptation is written: KYTY_HLX_PROTON, since Kyty looks for Proton only in
+# /usr/share/steam (read-only on SteamOS). Everything else stays MastaG's
+# default. A key already in the file is kept (user edits win).
 kyty_game_env_defaults() {
     local img=$1 gamesdir=${2:-$REAL_HOME/Games/PS5} proton game param title f added=0
     proton=$(kyty_hlx_proton)
@@ -7729,7 +7772,7 @@ kyty_game_env_defaults() {
         title=$(grep -o '"titleId" *: *"[^"]*"' <<<"$param" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
         title=${title:-$(basename "$game" .zar)}
         f="$envdir/$title"
-        local -a want=("RADV_DIRECTMESH=1")
+        local -a want=()
         [[ -n "$proton" ]] && want+=("KYTY_HLX_PROTON=$proton")
         local kv
         for kv in "${want[@]}"; do
@@ -7744,7 +7787,7 @@ kyty_game_env_defaults() {
     shopt -u nullglob
     chown "$REAL_USER:$REAL_USER" "$envdir"
     if (( added )); then
-        print_success "Per-game settings written to ~/.config/KytyPS5-Native/env (DirectMesh, Helix Proton)."
+        print_success "Per-game settings written to ~/.config/KytyPS5-Native/env (Helix Proton)."
     fi
     [[ -n "$proton" ]] || print_info "proton-cachyos-native-bc250 not installed — Helix (HLX FSR4/DLSS) needs it (Proton menu)."
 }
@@ -7774,13 +7817,14 @@ run_kyty_status() {
     [[ -n "$img" ]] || { print_info "No AppImage in ${KYTY_DIR}."; return 0; }
     echo "  Release: $(cat "$KYTY_DIR/RELEASE" 2>/dev/null || echo unknown)"
     echo "  Cmdline: $(grep -oE 'ttm\.pages_limit=[0-9]+|amdgpu\.(sched_policy|vm_update_mode|cwsr_enable)=-?[0-9]+' /proc/cmdline | tr '\n' ' ')"
+    echo "  ksoftirqd: $(kyty_softirq_state)$(kyty_softirq_installed && echo " (bc250-ksoftirqd-rt.service)")"
     echo ""
     runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$REAL_USER")/bus" "$img" --doctor || true
 }
 
 revert_kyty() {
     print_step "KYTY" "Revert KytyPS5-Native"
-    confirm "Removes the GPU helper, the zswap tweak, the kernel parameters and the AppImage (saves are kept). Proceed?" || return 0
+    confirm "Removes the GPU helper, the zswap tweak, the ksoftirqd service, the kernel parameters and the AppImage (saves are kept). Proceed?" || return 0
     local img; img=$(kyty_appimage)
     if [[ -n "$img" ]]; then
         kyty_root "$img" --remove-helper || print_error "Upstream --remove-helper reported errors."
@@ -7791,6 +7835,7 @@ revert_kyty() {
         systemctl daemon-reload
     fi
     kyty_cmdline_revert || print_error "Could not restore GRUB — check ${GRUB_DEFAULT}.bak-kyty"
+    kyty_softirq_revert
     kyty_legacy_cleanup
     rm -f "$REAL_HOME/.local/share/applications/kytyps5-native-appimage.desktop" \
           "$REAL_HOME/.local/share/icons/hicolor/scalable/apps/kytyps5-native-appimage.svg"
