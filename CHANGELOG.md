@@ -9,6 +9,15 @@ before the toolkit adopted numbered releases.
 
 ## Unreleased
 
+- **Window map for KytyPS5-Native** (Combined / GFX1013 Fix, kernel 7.2.7): amdgpu patch 0023,
+  MastaG/erewego's linux-cachyos-bc250 window map (`DRM_IOCTL_AMDGPU_BC250_WINMAP`) for the
+  driver module alone. Kyty (`KYTY_AMM_WINMAP`, on for GTA VI) maps its guest memory pieces in
+  batches with one GPU TLB flush per batch instead of three syscalls and ~9 flushes per piece.
+  Without upstream's kernel-core patch 0043 the CPU flushes are coalesced per range of adjacent
+  pieces; the opt-in one-job page-table batch is left out. Off in the driver by default; Game
+  Tune (`WINMAP=1`) turns it on while its service runs, and Kyty falls back to its old path when
+  it is off.
+
 - **Game Tune for every game** (Extras → T): `bc250-kyty-tune` becomes `bc250-game-tune` and
   works for anything Steam starts (Steam games and non-Steam shortcuts) plus a process list for
   games started outside Steam. While a game runs: CPU governor performance, swappiness 10,

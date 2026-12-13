@@ -533,8 +533,12 @@ case "$BASE" in
             # toolkit original: 0015's 2 MiB fault waits for a reserved BO like the 4 KiB one
             # (amdgpu.bc250_huge_wait=0 turns it off)
             "$HERE/0022-bc250-huge-fault-wait-reserved.patch"
+            # linux-cachyos-bc250 0044 (window map, DRM_IOCTL_AMDGPU_BC250_WINMAP) for
+            # amdgpu.ko alone: no 0043 (CPU zaps coalesced instead), no onejob batch.
+            # Off until amdgpu.bc250_winmap=1 (the game tune sets it while Kyty runs).
+            "$HERE/0023-bc250-amdgpu-window-map.patch"
         ) ;;
-    *)  echo "note: Kyty VM patches 0010-0017/0021-0022 are 7.2.7-only; skipped on $BASE" ;;
+    *)  echo "note: Kyty VM patches 0010-0017/0021-0023 are 7.2.7-only; skipped on $BASE" ;;
 esac
 if [ "$WITH_GFX1013" = 1 ]; then
     for p in "${GFX1013_PATCHES[@]}"; do

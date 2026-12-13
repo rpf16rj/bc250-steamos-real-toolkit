@@ -41,7 +41,7 @@ AMDGPU=/sys/module/amdgpu/parameters
 
 load_conf() {
     SWAPPINESS=1 THP_DEFRAG=1 CPU_GOV=1 COMPACT=1 THP_SHMEM=1 IRQ_PIN=1 GPU_HUGE_FAULT=0
-    NO_MIGRATE=1 WQ_PIN=1 CSTATE=1 CSTATE_ALL=1 L3_CAT=1 L3_HELPER_WAYS=4
+    NO_MIGRATE=1 WQ_PIN=1 CSTATE=1 CSTATE_ALL=1 L3_CAT=1 L3_HELPER_WAYS=4 WINMAP=1
     GAMES="kyty_emulator"
     # shellcheck source=/dev/null
     [[ -r $CONF ]] && . "$CONF"
@@ -182,6 +182,17 @@ l3_restore() {
     rm -f "$STATE/l3" "$STATE/resctrl-mounted"
 }
 
+# amdgpu.bc250_winmap (toolkit patch 0023, linux-cachyos-bc250 0044): Kyty's window map (KYTY_AMM_WINMAP) asks for it
+# with QUERY when it starts, so it is set while this service runs (not only while Kyty does). Only a caller of the
+# BC-250 window-map ioctl sees it; amdgpu.ko without 0023 has no such parameter.
+SAVED_W=$STATE/saved-winmap
+winmap_on() {
+    (( WINMAP )) && [[ -e $AMDGPU/bc250_winmap ]] || return 0
+    mkdir -p "$STATE"
+    set_val "$SAVED_W" $AMDGPU/bc250_winmap 1
+}
+winmap_off() { restore_file "$SAVED_W"; }
+
 restore_file() {
     local saved=$1 f v
     [[ -s $saved ]] || return 0
@@ -205,8 +216,10 @@ restore() {
 }
 
 watch() {
-    trap 'restore; exit 0' TERM INT
+    trap 'restore; winmap_off; exit 0' TERM INT
     restore   # leftovers of a crash
+    winmap_off
+    winmap_on
     while :; do
         if game_running; then
             [[ -s $SAVED ]] || apply_generic
@@ -225,7 +238,7 @@ rd() { cat "$1" 2>/dev/null || echo "?"; }
 
 status() {
     echo "conf ($CONF): SWAPPINESS=$SWAPPINESS THP_DEFRAG=$THP_DEFRAG CPU_GOV=$CPU_GOV COMPACT=$COMPACT"
-    echo "  Kyty: THP_SHMEM=$THP_SHMEM IRQ_PIN=$IRQ_PIN GPU_HUGE_FAULT=$GPU_HUGE_FAULT NO_MIGRATE=$NO_MIGRATE WQ_PIN=$WQ_PIN CSTATE=$CSTATE CSTATE_ALL=$CSTATE_ALL L3_CAT=$L3_CAT/$L3_HELPER_WAYS; GAMES=\"$GAMES\""
+    echo "  Kyty: THP_SHMEM=$THP_SHMEM IRQ_PIN=$IRQ_PIN GPU_HUGE_FAULT=$GPU_HUGE_FAULT NO_MIGRATE=$NO_MIGRATE WQ_PIN=$WQ_PIN CSTATE=$CSTATE CSTATE_ALL=$CSTATE_ALL L3_CAT=$L3_CAT/$L3_HELPER_WAYS WINMAP=$WINMAP; GAMES=\"$GAMES\""
     echo "memlock: drop-in $([[ -e ${MEMLOCK_DROPINS[0]} ]] && echo yes || echo no), this session's hard limit $(ulimit -Hl) KiB"
     if [[ -d $L3_GROUP ]]; then
         local d occ=""
@@ -266,6 +279,7 @@ CSTATE=$CSTATE         # CPU C2/C3 off on CPUs 13-15 (faster fence wake-ups)
 CSTATE_ALL=$CSTATE_ALL     # C2/C3 off on every CPU (faster job-worker wake-ups; more idle power/heat)
 L3_CAT=$L3_CAT         # Kyty's own threads limited to L3_HELPER_WAYS of 16 L3 ways (resctrl), the title keeps all
 L3_HELPER_WAYS=$L3_HELPER_WAYS
+WINMAP=$WINMAP         # amdgpu bc250_winmap while this service runs (Kyty's window map, KYTY_AMM_WINMAP; patch 0023)
 # Games started outside Steam, by process name (space-separated):
 GAMES="$GAMES"
 EOF

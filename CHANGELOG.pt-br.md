@@ -9,6 +9,15 @@ como histórico datado de antes da adoção de versões numeradas.
 
 ## Não lançado
 
+- **Window map para o KytyPS5-Native** (Combined / GFX1013 Fix, kernel 7.2.7): patch 0023 do amdgpu,
+  o window map do linux-cachyos-bc250 de MastaG/erewego (`DRM_IOCTL_AMDGPU_BC250_WINMAP`) só no
+  módulo do driver. O Kyty (`KYTY_AMM_WINMAP`, ligado no GTA VI) mapeia os pedaços da memória do
+  jogo em lotes, com uma invalidação de TLB da GPU por lote, em vez de três syscalls e ~9
+  invalidações por pedaço. Sem o patch 0043 do núcleo do kernel, as invalidações da CPU são
+  agrupadas por faixa de pedaços vizinhos; o lote opcional de tabelas de página num só job ficou
+  de fora. Desligado no driver por padrão; o Game Tune (`WINMAP=1`) liga enquanto o serviço roda,
+  e o Kyty volta ao caminho antigo quando está desligado.
+
 - **Game Tune para todos os jogos** (Extras → T): o `bc250-kyty-tune` vira `bc250-game-tune` e
   vale para tudo que a Steam inicia (jogos da Steam e atalhos não-Steam), mais uma lista de
   processos para jogos abertos fora da Steam. Enquanto um jogo roda: governor da CPU em
