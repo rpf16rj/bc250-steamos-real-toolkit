@@ -9,6 +9,15 @@ before the toolkit adopted numbered releases.
 
 ## Unreleased
 
+- **Kernel fixes from MastaG's linux-cachyos-bc250** (Combined / GFX1013 Fix, kernel 7.2.7):
+  patches 0024-0027 carry the 2026-12-12 fixes (PRs by kalpakprod) into the toolkit's ports.
+  The 2 MiB CPU fault (0015) no longer keeps a bare device pointer that `bc250_huge_zap`
+  could use after a driver unbind, and its bounds check cannot wrap around. Splitting a 2 MiB
+  GPU window at both ends checks both before rewriting either (0017). Also fixed: an EOP log
+  event cleared with its event (0008), the DWORD alignment ioctl serialized with VMID release
+  (0019), and the HDR10+ property kept per device (0020). A second toolkit build on the same
+  tree now resets the window-map files (0023) instead of stopping on a half-applied patch.
+
 - **Window map for KytyPS5-Native** (Combined / GFX1013 Fix, kernel 7.2.7): amdgpu patch 0023,
   MastaG/erewego's linux-cachyos-bc250 window map (`DRM_IOCTL_AMDGPU_BC250_WINMAP`) for the
   driver module alone. Kyty (`KYTY_AMM_WINMAP`, on for GTA VI) maps its guest memory pieces in

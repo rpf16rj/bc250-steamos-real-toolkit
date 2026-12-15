@@ -1,0 +1,82 @@
+From: rpf16rj
+Subject: [PATCH] drm/amd/display: BC-250 HDR10+ VSIF property per device (linux-cachyos-bc250 0042)
+
+Upstream fix 1b390081 for the toolkit's 0020: the BC250_HDR10PLUS_VSIF
+property lives in amdgpu_display_manager instead of a static pointer, and is
+forgotten when the DRM device is destroyed (no stale property after a
+driver rebind).
+---
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 26f16b0..da8da15 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -2958,6 +2958,7 @@ static void amdgpu_dm_fini(struct amdgpu_device *adev)
+ 		amdgpu_dm_ism_force_full_power(&adev->dm);
+ 
+ 	amdgpu_dm_destroy_drm_device(&adev->dm);
++	adev->dm.bc250_h10p_prop = NULL;
+ 
+ #if defined(CONFIG_DRM_AMD_SECURE_DISPLAY)
+ 	if (adev->dm.secure_display_ctx.crtc_ctx) {
+@@ -8567,12 +8568,6 @@ amdgpu_dm_connector_detect(struct drm_connector *connector, bool force)
+ 			connector_status_disconnected);
+ }
+ 
+-/*
+- * BC-250: per-frame HDR10+ VSIF payload (27 bytes: OUI 8b 84 90 + 24).
+- * Created once, with the first device's drm_device: fine for a single-GPU board.
+- */
+-static struct drm_property *bc250_h10p_prop;
+-
+ static void bc250_connector_destroy_state(struct drm_connector *connector,
+ 					  struct drm_connector_state *state)
+ {
+@@ -8641,7 +8636,7 @@ int amdgpu_dm_connector_atomic_set_property(struct drm_connector *connector,
+ 			dm_new_state->abm_level = val;
+ 		}
+ 		ret = 0;
+-	} else if (bc250_h10p_prop && property == bc250_h10p_prop) {
++	} else if (adev->dm.bc250_h10p_prop && property == adev->dm.bc250_h10p_prop) {
+ 		struct drm_property_blob *blob = NULL;
+ 
+ 		if (val) {
+@@ -8708,7 +8703,7 @@ int amdgpu_dm_connector_atomic_get_property(struct drm_connector *connector,
+ 			*val = (dm_state->abm_level != ABM_LEVEL_IMMEDIATE_DISABLE) ?
+ 				dm_state->abm_level : 0;
+ 		ret = 0;
+-	} else if (bc250_h10p_prop && property == bc250_h10p_prop) {
++	} else if (adev->dm.bc250_h10p_prop && property == adev->dm.bc250_h10p_prop) {
+ 		*val = dm_state->bc250_h10p_blob ? dm_state->bc250_h10p_blob->base.id : 0;
+ 		ret = 0;
+ 	}
+@@ -10197,11 +10192,12 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+ 	    connector_type == DRM_MODE_CONNECTOR_eDP) {
+ 		drm_connector_attach_hdr_output_metadata_property(&aconnector->base);
+ 		if (connector_type != DRM_MODE_CONNECTOR_eDP && !aconnector->mst_root) {
+-			if (!bc250_h10p_prop)
+-				bc250_h10p_prop = drm_property_create(dm->ddev, DRM_MODE_PROP_BLOB,
+-								      "BC250_HDR10PLUS_VSIF", 0);
+-			if (bc250_h10p_prop)
+-				drm_object_attach_property(&aconnector->base.base, bc250_h10p_prop, 0);
++			/* BC-250: per-frame HDR10+ VSIF payload (27 bytes: OUI 8b 84 90 + 24) */
++			if (!dm->bc250_h10p_prop)
++				dm->bc250_h10p_prop = drm_property_create(dm->ddev, DRM_MODE_PROP_BLOB,
++									  "BC250_HDR10PLUS_VSIF", 0);
++			if (dm->bc250_h10p_prop)
++				drm_object_attach_property(&aconnector->base.base, dm->bc250_h10p_prop, 0);
+ 		}
+ 
+ 		if (!aconnector->mst_root) {
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index 24319ef..10cfbf9 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -753,6 +753,8 @@ struct amdgpu_display_manager {
+ 	 * Buffer info for the boot time crc.
+ 	 */
+ 	struct dm_boot_time_crc_info boot_time_crc_info;
++	/* BC-250: per-frame HDR10+ VSIF blob property owned by dm->ddev */
++	struct drm_property *bc250_h10p_prop;
+ };
+ 
+ enum dsc_clock_force_state {

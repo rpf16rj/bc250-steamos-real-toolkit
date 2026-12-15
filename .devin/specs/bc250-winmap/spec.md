@@ -47,6 +47,13 @@ kernel; a full kernel is out of scope (stay on Valve 7.2.7, reversible).
 Implemented: 0023 applies and reverses on the 7.2.7 tree; `build.sh --gfx1013
 --audio --dsc` builds and verifies amdgpu.ko with it. Not yet tested on hardware.
 
+## Follow-up (2026-12-15)
+- build.sh: 0023's files (Makefile, amdgpu_kms.c, amdgpu_gem.h) and the new
+  winmap sources are reset with the GFX1013 set; a second run on the same tree
+  re-applies 0023 instead of dying on it. Verified with two consecutive runs.
+- Upstream fixes ported as 0024-0027 (see CHANGELOG). Upstream's 0044 OOM fix
+  (e53d3bff) only touches the onejob batch, which 0023 leaves out.
+
 ## Verification
 dry-run apply + reverse on a pristine 7.2.7 tree with 0001-0022; module build
 in the toolkit flow; user tests on hardware: QUERY ok in Kyty log, GTA VI with

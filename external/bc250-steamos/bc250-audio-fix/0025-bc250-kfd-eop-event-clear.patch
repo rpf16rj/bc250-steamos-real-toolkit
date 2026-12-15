@@ -1,0 +1,22 @@
+From: rpf16rj
+Subject: [PATCH] drm/amdkfd: BC-250 EOP log event cleared with its event (linux-cachyos-bc250 0024)
+
+Upstream fix 7b9f291a for the toolkit's 0008: the EOP log names an event
+by ID; it is cleared when that event is destroyed, before the ID can be
+reused by another event.
+---
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_events.c b/drivers/gpu/drm/amd/amdkfd/kfd_events.c
+index 02ee750..d366532 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_events.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_events.c
+@@ -280,6 +280,10 @@ static void destroy_event(struct kfd_process *p, struct kfd_event *ev)
+ 	    ev->type == KFD_EVENT_TYPE_DEBUG)
+ 		p->signal_event_count--;
+ 
++	/* BC-250: an EOP log naming this event stops before its ID can be reused */
++	if (READ_ONCE(p->bc250_eop_log_event) == ev->event_id + 1)
++		WRITE_ONCE(p->bc250_eop_log_event, 0);
++
+ 	idr_remove(&p->event_idr, ev->event_id);
+ 	kfree_rcu(ev, rcu);
+ }

@@ -9,6 +9,17 @@ como histórico datado de antes da adoção de versões numeradas.
 
 ## Não lançado
 
+- **Correções de kernel do linux-cachyos-bc250 do MastaG** (Combined / GFX1013 Fix, kernel 7.2.7):
+  os patches 0024-0027 trazem para os ports do toolkit as correções de 2026-12-12 (PRs de
+  kalpakprod). O fault de 2 MiB da CPU (0015) não guarda mais um ponteiro solto do dispositivo
+  que o `bc250_huge_zap` podia usar depois de o driver ser desligado, e a checagem de limites
+  não dá mais a volta. Dividir uma janela de 2 MiB da GPU nas duas pontas confere as duas antes
+  de reescrever qualquer uma (0017). Também corrigidos: o evento de log EOP limpo junto com o
+  evento (0008), o ioctl de alinhamento DWORD serializado com a liberação do VMID (0019) e a
+  propriedade HDR10+ guardada por dispositivo (0020). Um segundo build do toolkit na mesma
+  árvore agora volta os arquivos do window map (0023) ao original, em vez de parar num patch
+  meio aplicado.
+
 - **Window map para o KytyPS5-Native** (Combined / GFX1013 Fix, kernel 7.2.7): patch 0023 do amdgpu,
   o window map do linux-cachyos-bc250 de MastaG/erewego (`DRM_IOCTL_AMDGPU_BC250_WINMAP`) só no
   módulo do driver. O Kyty (`KYTY_AMM_WINMAP`, ligado no GTA VI) mapeia os pedaços da memória do
