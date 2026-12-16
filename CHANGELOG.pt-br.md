@@ -9,6 +9,12 @@ como histórico datado de antes da adoção de versões numeradas.
 
 ## Não lançado
 
+- **Overclock aplicado com segurança** (Combined / GFX1013 Fix, kernel 7.2.7): o patch 0028 do
+  amdgpu porta o 0010 do linux-cachyos-bc250 (kalpakprod, 16/12/2026). Ao aplicar clock e voltagem
+  da GPU, o clock novo não roda mais por um instante na voltagem antiga, mais baixa: a voltagem sobe
+  antes do clock e o clock desce antes da voltagem. O overclock restaurado depois de um resume ou
+  reset da GPU usa a mesma ordem.
+
 - **Correções de kernel do linux-cachyos-bc250 do MastaG** (Combined / GFX1013 Fix, kernel 7.2.7):
   os patches 0024-0027 trazem para os ports do toolkit as correções de 2026-12-12 (PRs de
   kalpakprod). O fault de 2 MiB da CPU (0015) não guarda mais um ponteiro solto do dispositivo

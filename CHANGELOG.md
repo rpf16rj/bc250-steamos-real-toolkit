@@ -9,6 +9,12 @@ before the toolkit adopted numbered releases.
 
 ## Unreleased
 
+- **Safer overclock commits** (Combined / GFX1013 Fix, kernel 7.2.7): amdgpu patch 0028 ports
+  linux-cachyos-bc250 0010 (kalpakprod, 2026-12-16). Committing a GPU clock and voltage no longer
+  runs the new clock on the old, lower voltage for a moment: the voltage goes up before the clock,
+  and the clock goes down before the voltage. The overclock restored after a resume or GPU reset
+  uses the same order.
+
 - **Kernel fixes from MastaG's linux-cachyos-bc250** (Combined / GFX1013 Fix, kernel 7.2.7):
   patches 0024-0027 carry the 2026-12-12 fixes (PRs by kalpakprod) into the toolkit's ports.
   The 2 MiB CPU fault (0015) no longer keeps a bare device pointer that `bc250_huge_zap`

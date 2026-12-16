@@ -421,6 +421,8 @@ MASTAG_LATE_PATCHES=(
     # (HDR10+ property per device)
     "$HERE/0026-bc250-kfd-align-lock.patch"
     "$HERE/0027-bc250-hdr10plus-prop-per-device.patch"
+    # linux-cachyos-bc250 0010 of 2026-12-16 (kalpakprod #35): VID/clock order on OD commit
+    "$HERE/0028-bc250-od-commit-order.patch"
 )
 case "$BASE" in
     7.2.7|7.2.7-*)
