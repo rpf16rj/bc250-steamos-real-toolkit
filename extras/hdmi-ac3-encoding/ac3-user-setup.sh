@@ -28,6 +28,8 @@ context.modules = [
       capture.props = {
         node.name = "bc250-ac3-3.1"
         media.class = "Audio/Sink"
+        # Listed like a device: Plasma's volume applet and Steam hide virtual sinks.
+        node.virtual = false
         audio.position = [ FL FR FC LFE ]
       }
       playback.props = {
@@ -48,6 +50,8 @@ context.modules = [
       capture.props = {
         node.name = "bc250-ac3-2.0"
         media.class = "Audio/Sink"
+        # Listed like a device: Plasma's volume applet and Steam hide virtual sinks.
+        node.virtual = false
         audio.position = [ FL FR ]
       }
       playback.props = {
