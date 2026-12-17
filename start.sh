@@ -3944,8 +3944,8 @@ install_ac3_surround() {
         print_info "Receiver should show Dolby Digital (DD/DD+) when audio plays."
         print_info "The sink stays active for 1 hour after last sound to prevent PCM fallback."
         if echo "$user_output" | grep -q "^DOWNMIX=3.1"; then
-            print_info "Fewer speakers? Pick \"AC-3 3.1 (front + center + sub)\" or \"AC-3 2.0 (stereo)\" as the"
-            print_info "output (Steam's audio settings): same Dolby Digital stream, surround folded into the front."
+            print_info "Outputs: \"AC-3 5.1 (surround)\", \"AC-3 3.1 (front + center + sub)\" and \"AC-3 2.0 (stereo)\""
+            print_info "(Steam's or KDE's audio settings): same Dolby Digital stream; 3.1/2.0 fold the surround into the front."
         fi
     else
         print_error "AC-3 installation failed."

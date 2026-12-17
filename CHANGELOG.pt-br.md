@@ -14,10 +14,11 @@ como histórico datado de antes da adoção de versões numeradas.
   e o som da Steam ia para o controle. Agora a saída AC-3 sempre ganha, a menos que você escolha
   outra à mão. Rode a instalação do AC-3 de novo para ganhar isso.
 
-- **Saídas AC-3 3.1 e 2.0** (HDMI AC-3 Surround): para 2 caixas + center + sub, ou só 2 caixas.
-  Duas saídas novas, "AC-3 3.1 (front + center + sub)" e "AC-3 2.0 (stereo)", mandam o mesmo sinal
-  Dolby Digital com os canais surround dos jogos misturados nas caixas da frente. Escolha uma nas
-  configurações de áudio da Steam; rode a instalação do AC-3 de novo para ganhar as duas.
+- **Saídas AC-3 5.1, 3.1 e 2.0** (HDMI AC-3 Surround): três saídas que aparecem como dispositivos
+  nas configurações de áudio da Steam e do KDE, todas no mesmo sinal Dolby Digital: "AC-3 5.1
+  (surround)", "AC-3 3.1 (front + center + sub)" para 2 caixas + center + sub, e "AC-3 2.0
+  (stereo)". A 3.1 e a 2.0 misturam os canais surround dos jogos nas caixas da frente. Rode a
+  instalação do AC-3 de novo para ganhar as três.
 
 - **BC-250 Sleep v1.2.4** (Extras → S): fixado no v1.2.4 do superkeka (com checksum). Os scripts
   de sleep são os mesmos do v1.2.3; o pacote do plugin Decky agora informa o repositório dele.

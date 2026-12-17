@@ -84,10 +84,14 @@ device as the output:
 
 Your receiver should now show Dolby Digital when audio plays.
 
-### Fewer speakers: AC-3 3.1 and 2.0 (toolkit install)
+### AC-3 5.1, 3.1 and 2.0 outputs (toolkit install)
 
-The toolkit's install (`ac3-user-setup.sh install`) also adds two sinks that feed the
-same AC-3 5.1 sink, for setups without rear speakers:
+The toolkit's install (`ac3-user-setup.sh install`) also adds three outputs that feed the
+same AC-3 5.1 sink, listed like devices (the HDMI card's own AC-3 sink only shows as a
+profile of the card):
+
+- **AC-3 5.1 (surround)** — the full 5.1; the games' side channels go to the stream's
+  rear pair.
 
 - **AC-3 3.1 (front + center + sub)** — PipeWire's channel mixer folds the games'
   surround channels into front left/right (-3 dB); center and LFE stay as they are.
@@ -97,7 +101,8 @@ same AC-3 5.1 sink, for setups without rear speakers:
 The receiver still gets a Dolby Digital 5.1 stream (its unused channels silent), so
 nothing switches when you change outputs: pick one in Steam's audio settings like
 any other output. They are PipeWire loopbacks in
-`~/.config/pipewire/pipewire.conf.d/bc250-ac3-downmix.conf`; revert removes them.
+`~/.config/pipewire/pipewire.conf.d/bc250-ac3-downmix.conf`, rewritten by every install
+whose set differs; revert removes them.
 
 ## How it works
 
