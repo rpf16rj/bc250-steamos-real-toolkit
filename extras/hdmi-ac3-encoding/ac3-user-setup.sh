@@ -6,8 +6,10 @@
 ACTION="${1:-install}"
 WP_CONF_DIR="${HOME}/.config/wireplumber/wireplumber.conf.d"
 WP_CONF="${WP_CONF_DIR}/ac3-profile.conf"
-PW_CONF_DIR="${HOME}/.config/pipewire/pipewire.conf.d"
-PW_DOWNMIX_CONF="${PW_CONF_DIR}/bc250-ac3-downmix.conf"
+# Before 2026-12-18 the outputs were loopbacks in PipeWire's own config: removed on install.
+PW_DOWNMIX_CONF="${HOME}/.config/pipewire/pipewire.conf.d/bc250-ac3-downmix.conf"
+UNIT_DIR="${HOME}/.config/systemd/user"
+DOWNMIX_OUTPUTS="5.1 3.1 2.0"
 
 # Three sinks listed like devices, all feeding the AC-3 5.1 sink (same Dolby Digital
 # stream, no card profile switch; they show up in Steam's and Plasma's output lists):
@@ -15,82 +17,71 @@ PW_DOWNMIX_CONF="${PW_CONF_DIR}/bc250-ac3-downmix.conf"
 #   "AC-3 3.1": front L/R + center + sub. PipeWire's channel mixer folds the games'
 #               surround channels into the front pair; the stream's surrounds stay silent.
 #   "AC-3 2.0": everything in front L/R (center at -3 dB, LFE mixed in).
-# Each is a loopback whose playback side links port by port (stream.dont-remix) to the
-# AC-3 sink and never falls back to another sink (no loop through the default sink).
-write_downmix_conf() {
-    local target="$1" out="${2:-$PW_DOWNMIX_CONF}"
-    mkdir -p "$PW_CONF_DIR"
-    cat > "$out" << PWEOF
-# BC-250 toolkit: AC-3 downmix sinks for 3.1 and 2.0 speaker setups -> ${target}
-context.modules = [
-  { name = libpipewire-module-loopback
-    args = {
-      node.description = "AC-3 5.1 (surround)"
-      capture.props = {
-        node.name = "bc250-ac3-5.1"
-        media.class = "Audio/Sink"
-        # Listed like a device: Plasma's volume applet and Steam hide virtual sinks.
-        node.virtual = false
-        audio.position = [ FL FR FC LFE RL RR ]
-      }
-      playback.props = {
-        node.name = "bc250-ac3-5.1.out"
-        node.passive = true
-        target.object = "${target}"
-        node.dont-fallback = true
-        node.dont-reconnect = true
-        node.dont-move = true
-        stream.dont-remix = true
-        audio.position = [ FL FR FC LFE RL RR ]
-      }
-    }
-  }
-  { name = libpipewire-module-loopback
-    args = {
-      node.description = "AC-3 3.1 (front + center + sub)"
-      capture.props = {
-        node.name = "bc250-ac3-3.1"
-        media.class = "Audio/Sink"
-        # Listed like a device: Plasma's volume applet and Steam hide virtual sinks.
-        node.virtual = false
-        audio.position = [ FL FR FC LFE ]
-      }
-      playback.props = {
-        node.name = "bc250-ac3-3.1.out"
-        node.passive = true
-        target.object = "${target}"
-        node.dont-fallback = true
-        node.dont-reconnect = true
-        node.dont-move = true
-        stream.dont-remix = true
-        audio.position = [ FL FR FC LFE ]
-      }
-    }
-  }
-  { name = libpipewire-module-loopback
-    args = {
-      node.description = "AC-3 2.0 (stereo)"
-      capture.props = {
-        node.name = "bc250-ac3-2.0"
-        media.class = "Audio/Sink"
-        # Listed like a device: Plasma's volume applet and Steam hide virtual sinks.
-        node.virtual = false
-        audio.position = [ FL FR ]
-      }
-      playback.props = {
-        node.name = "bc250-ac3-2.0.out"
-        node.passive = true
-        target.object = "${target}"
-        node.dont-fallback = true
-        node.dont-reconnect = true
-        node.dont-move = true
-        stream.dont-remix = true
-        audio.position = [ FL FR ]
-      }
-    }
-  }
-]
-PWEOF
+# Each is a pw-loopback whose playback side links port by port (stream.dont-remix) to the
+# AC-3 sink and never falls back to another sink (no loop through the default sink). A
+# loopback unloads itself when its target goes away (card profile switch, HDMI replug, a
+# Game Mode modeset) and when it starts without one, so each runs as a user service that
+# restarts every 3 s: it is back as soon as the AC-3 sink is.
+downmix_unit() { # <5.1|3.1|2.0> <target sink>: the unit file's text
+    local out="$1" target="$2" desc pos
+    case "$out" in
+        5.1) desc="AC-3 5.1 (surround)";              pos="FL,FR,FC,LFE,RL,RR" ;;
+        3.1) desc="AC-3 3.1 (front + center + sub)";  pos="FL,FR,FC,LFE" ;;
+        2.0) desc="AC-3 2.0 (stereo)";                pos="FL,FR" ;;
+    esac
+    cat << UNITEOF
+[Unit]
+Description=BC-250 ${desc} output (loopback into the AC-3 sink)
+After=pipewire.service wireplumber.service
+PartOf=pipewire.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/pw-loopback -n bc250-ac3-${out} '--capture-props=node.name=bc250-ac3-${out} node.description="${desc}" media.class=Audio/Sink node.virtual=false audio.position=[${pos}]' '--playback-props=node.name=bc250-ac3-${out}.out node.description="${desc} output" node.passive=true target.object=${target} node.dont-fallback=true node.dont-move=true stream.dont-remix=true audio.position=[${pos}]'
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=pipewire.service
+UNITEOF
+}
+
+# install_downmix <target sink>: (re)writes the units; restarts the ones that changed.
+install_downmix() {
+    local target="$1" out unit changed
+    mkdir -p "$UNIT_DIR"
+    if [[ -f "$PW_DOWNMIX_CONF" ]]; then
+        rm -f "$PW_DOWNMIX_CONF"
+        systemctl --user restart pipewire pipewire-pulse wireplumber 2>/dev/null || true
+        sleep 4
+    fi
+    for out in $DOWNMIX_OUTPUTS; do
+        unit="$UNIT_DIR/bc250-ac3-out-${out}.service"
+        changed=1
+        downmix_unit "$out" "$target" > "$unit.new"
+        if cmp -s "$unit.new" "$unit"; then rm -f "$unit.new"; changed=0; else mv -f "$unit.new" "$unit"; fi
+        systemctl --user daemon-reload
+        systemctl --user enable "bc250-ac3-out-${out}.service" >/dev/null 2>&1 || true
+        if [[ $changed = 1 ]]; then
+            systemctl --user restart "bc250-ac3-out-${out}.service" 2>/dev/null || true
+        else
+            systemctl --user start "bc250-ac3-out-${out}.service" 2>/dev/null || true
+        fi
+    done
+    sleep 2
+}
+
+remove_downmix() {
+    local out
+    for out in $DOWNMIX_OUTPUTS; do
+        systemctl --user disable --now "bc250-ac3-out-${out}.service" >/dev/null 2>&1 || true
+        rm -f "$UNIT_DIR/bc250-ac3-out-${out}.service"
+    done
+    systemctl --user daemon-reload
+    if [[ -f "$PW_DOWNMIX_CONF" ]]; then
+        rm -f "$PW_DOWNMIX_CONF"
+        systemctl --user restart pipewire pipewire-pulse 2>/dev/null || true
+    fi
 }
 
 case "$ACTION" in
@@ -207,17 +198,8 @@ WPEOF
         if [[ -n "$ac3_sink" ]]; then
             pactl set-default-sink "$ac3_sink" 2>/dev/null
             echo "SINK=$ac3_sink"
-            # The downmix sinks load with PipeWire: restart it (and the session) once.
-            # Rewritten when it differs (new sink name or a newer toolkit's set of sinks).
-            write_downmix_conf "$ac3_sink" "$PW_DOWNMIX_CONF.new"
-            if cmp -s "$PW_DOWNMIX_CONF.new" "$PW_DOWNMIX_CONF"; then
-                rm -f "$PW_DOWNMIX_CONF.new"
-            else
-                mv -f "$PW_DOWNMIX_CONF.new" "$PW_DOWNMIX_CONF"
-                systemctl --user restart pipewire pipewire-pulse wireplumber 2>/dev/null || true
-                sleep 4
-                pactl set-default-sink "$ac3_sink" 2>/dev/null || true
-            fi
+            install_downmix "$ac3_sink"
+            pactl set-default-sink "$ac3_sink" 2>/dev/null || true
             pactl list sinks short 2>/dev/null | grep -q "bc250-ac3-3.1" && echo "DOWNMIX=5.1,3.1,2.0" || echo "DOWNMIX="
             echo "SUCCESS"
         else
@@ -229,10 +211,7 @@ WPEOF
     revert)
         # Remove WirePlumber config and the downmix sinks
         rm -f "$WP_CONF"
-        if [[ -f "$PW_DOWNMIX_CONF" ]]; then
-            rm -f "$PW_DOWNMIX_CONF"
-            systemctl --user restart pipewire pipewire-pulse 2>/dev/null || true
-        fi
+        remove_downmix
 
         # Restart WirePlumber
         systemctl --user restart wireplumber 2>/dev/null || true

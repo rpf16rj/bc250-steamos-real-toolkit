@@ -19,6 +19,10 @@ como histórico datado de antes da adoção de versões numeradas.
   (surround)", "AC-3 3.1 (front + center + sub)" para 2 caixas + center + sub, e "AC-3 2.0
   (stereo)". A 3.1 e a 2.0 misturam os canais surround dos jogos nas caixas da frente. Rode a
   instalação do AC-3 de novo para ganhar as três.
+- **HDMI AC-3 Surround continua em Dolby Digital no Modo Jogo**: ao entrar no Modo Jogo, a placa
+  HDMI podia cair para estéreo PCM (ela escolhe o perfil de novo quando a tela reinicia, e o
+  estéreo tinha prioridade maior), levando junto as saídas AC-3. Agora o AC-3 vem primeiro, e as
+  três saídas voltam sozinhas sempre que a saída AC-3 volta.
 
 - **BC-250 Sleep v1.2.4** (Extras → S): fixado no v1.2.4 do superkeka (com checksum). Os scripts
   de sleep são os mesmos do v1.2.3; o pacote do plugin Decky agora informa o repositório dele.

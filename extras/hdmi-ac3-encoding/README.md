@@ -100,9 +100,14 @@ profile of the card):
 
 The receiver still gets a Dolby Digital 5.1 stream (its unused channels silent), so
 nothing switches when you change outputs: pick one in Steam's audio settings like
-any other output. They are PipeWire loopbacks in
-`~/.config/pipewire/pipewire.conf.d/bc250-ac3-downmix.conf`, rewritten by every install
-whose set differs; revert removes them.
+any other output. Each is a `pw-loopback` run by a user service
+(`~/.config/systemd/user/bc250-ac3-out-{5.1,3.1,2.0}.service`) that restarts every 3 s:
+a loopback unloads itself when the AC-3 sink goes away (profile switch, HDMI replug,
+Game Mode modeset), and the service brings it back as soon as the sink returns.
+Revert removes them.
+
+The AC-3 mappings in `bc250-hdmi-ac3.conf` rank above stereo PCM (6000 vs 5900), so
+when the card re-picks a profile on its own it stays on Dolby Digital.
 
 ## How it works
 
