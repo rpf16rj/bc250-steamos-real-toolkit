@@ -14,15 +14,15 @@ before the toolkit adopted numbered releases.
   sounds went to the controller. The AC-3 output now always wins unless you pick another output by
   hand. Re-run the AC-3 install to get it.
 
-- **AC-3 5.1, 3.1 and 2.0 outputs** (HDMI AC-3 Surround): three outputs listed like devices in
-  Steam's and KDE's audio settings, all on the same Dolby Digital stream: "AC-3 5.1 (surround)",
-  "AC-3 3.1 (front + center + sub)" for 2 speakers + center + sub, and "AC-3 2.0 (stereo)". 3.1
-  and 2.0 mix the games' surround channels into the front speakers. Re-run the AC-3 install to
-  get them.
+- **Dolby Digital 5.1, 3.1 and Stereo outputs** (HDMI AC-3 Surround): three outputs listed like
+  devices in Steam's and KDE's audio settings, all on the same Dolby Digital stream: "Dolby Digital
+  5.1", "Dolby Digital 3.1 (Front + Center + Sub)" for 2 speakers + center + sub, and "Dolby
+  Digital Stereo". 3.1 and Stereo mix the games' surround channels into the front speakers. They
+  never disappear: picking one while the HDMI card is on stereo PCM switches it back to Dolby
+  Digital. Re-run the AC-3 install to get them.
 - **HDMI AC-3 Surround stays on Dolby Digital in Game Mode**: entering Game Mode could drop the
   HDMI card to stereo PCM (the card re-picks its profile when the screen re-initializes, and
-  stereo ranked higher), taking the AC-3 outputs with it. AC-3 now ranks first, and the three
-  outputs come back by themselves whenever the AC-3 sink does.
+  stereo ranked higher). AC-3 now ranks first.
 
 - **BC-250 Sleep v1.2.4** (Extras → S): pinned to superkeka's v1.2.4 (checksum-verified). The
   sleep scripts are unchanged from v1.2.3; the Decky plugin package now names its repository.

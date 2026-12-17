@@ -90,21 +90,22 @@ The toolkit's install (`ac3-user-setup.sh install`) also adds three outputs that
 same AC-3 5.1 sink, listed like devices (the HDMI card's own AC-3 sink only shows as a
 profile of the card):
 
-- **AC-3 5.1 (surround)** — the full 5.1; the games' side channels go to the stream's
+- **Dolby Digital 5.1** — the full 5.1; the games' side channels go to the stream's
   rear pair.
 
-- **AC-3 3.1 (front + center + sub)** — PipeWire's channel mixer folds the games'
+- **Dolby Digital 3.1 (Front + Center + Sub)** — PipeWire's channel mixer folds the games'
   surround channels into front left/right (-3 dB); center and LFE stay as they are.
-- **AC-3 2.0 (stereo)** — everything mixed into front left/right (center -3 dB, LFE
+- **Dolby Digital Stereo** — everything mixed into front left/right (center -3 dB, LFE
   mixed in).
 
 The receiver still gets a Dolby Digital 5.1 stream (its unused channels silent), so
 nothing switches when you change outputs: pick one in Steam's audio settings like
-any other output. Each is a `pw-loopback` run by a user service
-(`~/.config/systemd/user/bc250-ac3-out-{5.1,3.1,2.0}.service`) that restarts every 3 s:
-a loopback unloads itself when the AC-3 sink goes away (profile switch, HDMI replug,
-Game Mode modeset), and the service brings it back as soon as the sink returns.
-Revert removes them.
+any other output. They always stay listed, whatever the card's profile: each is a
+`pw-loopback` that WirePlumber never links (a linked loopback unloads itself when its
+target goes away). `ac3-outputs.sh`, run by the user service `bc250-ac3-outputs.service`
+(copied to `~/.local/share/bc250-ac3/`), links them port by port to the AC-3 sink
+whenever it exists, and if one of them is picked while the card is on another profile
+(e.g. stereo PCM) it switches the card back to AC-3. Revert removes them.
 
 The AC-3 mappings in `bc250-hdmi-ac3.conf` rank above stereo PCM (6000 vs 5900), so
 when the card re-picks a profile on its own it stays on Dolby Digital.
