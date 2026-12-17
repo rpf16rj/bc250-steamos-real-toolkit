@@ -9,6 +9,11 @@ como histórico datado de antes da adoção de versões numeradas.
 
 ## Não lançado
 
+- **Saídas AC-3 3.1 e 2.0** (HDMI AC-3 Surround): para 2 caixas + center + sub, ou só 2 caixas.
+  Duas saídas novas, "AC-3 3.1 (front + center + sub)" e "AC-3 2.0 (stereo)", mandam o mesmo sinal
+  Dolby Digital com os canais surround dos jogos misturados nas caixas da frente. Escolha uma nas
+  configurações de áudio da Steam; rode a instalação do AC-3 de novo para ganhar as duas.
+
 - **BC-250 Sleep v1.2.4** (Extras → S): fixado no v1.2.4 do superkeka (com checksum). Os scripts
   de sleep são os mesmos do v1.2.3; o pacote do plugin Decky agora informa o repositório dele.
 

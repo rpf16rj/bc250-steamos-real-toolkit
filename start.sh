@@ -3932,7 +3932,7 @@ install_ac3_surround() {
     print_info "Installing WirePlumber config and selecting AC-3 profile..."
     local user_output
     user_output=$(sudo -u "$REAL_USER" env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" bash "$AC3_USER_SCRIPT" install 2>&1 || true)
-    echo "$user_output" | grep -v "^CARD=\|^SINK=\|^SUCCESS=\|^ERROR=\|^REVERTED=" || true
+    echo "$user_output" | grep -v "^CARD=\|^SINK=\|^SUCCESS=\|^ERROR=\|^REVERTED=\|^DOWNMIX=" || true
 
     local card_name ac3_sink
     card_name=$(echo "$user_output" | grep "^CARD=" | cut -d= -f2)
@@ -3943,6 +3943,10 @@ install_ac3_surround() {
         print_info "Default sink set to: $ac3_sink"
         print_info "Receiver should show Dolby Digital (DD/DD+) when audio plays."
         print_info "The sink stays active for 1 hour after last sound to prevent PCM fallback."
+        if echo "$user_output" | grep -q "^DOWNMIX=3.1"; then
+            print_info "Fewer speakers? Pick \"AC-3 3.1 (front + center + sub)\" or \"AC-3 2.0 (stereo)\" as the"
+            print_info "output (Steam's audio settings): same Dolby Digital stream, surround folded into the front."
+        fi
     else
         print_error "AC-3 installation failed."
         echo "$user_output" | grep "^ERROR:" | sed 's/^ERROR:/  Error:/' || true
