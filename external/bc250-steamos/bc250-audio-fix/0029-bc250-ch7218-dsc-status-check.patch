@@ -1,0 +1,276 @@
+BC-250: check the CH7218's DSC decoder after a DSC modeset
+
+After some warm reboots a CH7218 PCON keeps reporting a DSC decoder error
+(DP_DSC_STATUS 0x20f bit 2, CHUNK_LENGTH_ERROR) and shows rectangular blocks
+of noise every second or two, even idle. The DP side is clean: CR/EQ/symbol
+lock on all lanes, interlane aligned, zero symbol errors. Writing the bits
+back clears them and they are set again within five seconds. A forced
+re-detect (the trigger_hotplug sequence) fixes it immediately and for good,
+as does a replug or another reboot. Reported on 7.3.9-1.512 with firmware
+07.00.54 at 3840x2160@120 RGB with DSC over HBR2 x4 (#40). The likely cause:
+the converter stays powered through a warm reboot, keeps its old decoder
+state and does not always take over the PPS sent with the new DSC enable.
+
+cs_relink_at_boot does not help: its re-detect runs at the first bring-up,
+seconds before the compositor's 4K120 DSC modeset where this goes wrong.
+
+So after every modeset that enables DSC on a CH7218, read DP_DSC_STATUS
+once, cs_dsc_check_ms (2000) later. A clean read ends it. An error is
+cleared and read again cs_dsc_recheck_ms (2000) later; only an error that
+is back by then forces the relink's re-detect. A healthy converter reads
+0x00 and stays 0x00 after clearing (also on the reporter's board once
+re-detected), so this costs one AUX read per DSC modeset.
+
+On by default, like ch7218-dsc-restore: it can only act on a converter that
+reports a decoder error which survives clearing, which is never a working
+state. Loop breakers: the relink cooldown applies, and an error that is back
+within 30 s of a re-detect this check started is logged and left alone
+until the next modeset.
+
+Parameters (runtime-writable under /sys/module/amdgpu/parameters/):
+  amdgpu.cs_dsc_check_ms=2000    delay after the modeset before the read, 0 = off
+  amdgpu.cs_dsc_recheck_ms=2000  delay between clearing an error and the re-read
+amdgpu.cs_relink_debug=1 (the default) also logs clean reads.
+
+
+Port of linux-cachyos-bc250 0046 (2026-12-17, #40) to Valve 7.2.7, applied on top of
+bc250-cs-relink-after-long-blank.patch (only with --dsc).
+
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -495,6 +495,209 @@
+ 			cs_relink_is_boot_run ? "boot" : "blank", outcome);
+ }
+ 
++/*
++ * BC-250: check the CH7218's DSC decoder after a DSC modeset.
++ *
++ * After some warm reboots a CH7218 PCON keeps reporting a DSC decoder error
++ * (DP_DSC_STATUS 0x20f, CHUNK_LENGTH_ERROR) and shows blocks of noise every
++ * second or two, on a DP link that is otherwise clean: lanes locked, zero
++ * symbol errors. Writing the bits back clears them, and they are set again
++ * within seconds. A forced re-detect clears it for good, as does a replug.
++ * The converter stays powered through a warm reboot and apparently does not
++ * always take over the PPS sent with the new DSC enable (#40).
++ *
++ * cs_relink_at_boot cannot catch it: its re-detect runs at the first
++ * bring-up, before the compositor's 4K120 DSC modeset where this goes wrong.
++ * So after every modeset that enables DSC on a CH7218, read DP_DSC_STATUS
++ * once. A clean read ends it. An error is cleared (write 1 to clear) and read
++ * again; only an error that is back by then forces the same re-detect the
++ * relink above runs. A healthy converter reads 0x00 here and stays 0x00
++ * after clearing, so this costs one AUX read per DSC modeset and nothing
++ * else.
++ *
++ * Loop breakers: the relink cooldown applies, and if the error is back after
++ * a re-detect this check started, it gives up until the next modeset instead
++ * of re-detecting again.
++ *
++ * Parameters (runtime-writable):
++ *   amdgpu.cs_dsc_check_ms=2000    delay after the modeset before the first read, 0 = off
++ *   amdgpu.cs_dsc_recheck_ms=2000  delay between clearing the error and reading again
++ * cs_relink_debug=1 logs the clean reads as well.
++ */
++#define BC250_DM_CH7218_BRANCH_DEV_ID	0x2B02F0
++#define BC250_DP_DSC_STATUS		0x20f	/* DP 1.4 DSC_STATUS, write 1 to clear */
++#define BC250_DP_DSC_STATUS_ERRORS	0x07	/* RC underrun, RC overflow, chunk length */
++#define BC250_DSC_RELINK_WINDOW_MS	30000U
++
++static uint cs_dsc_check_ms = 2000;
++module_param(cs_dsc_check_ms, uint, 0644);
++MODULE_PARM_DESC(cs_dsc_check_ms,
++		 "BC-250: CH7218 only: this many ms after a DSC modeset, read DP_DSC_STATUS and force a re-detect if a decoder error survives clearing (0 = disabled)");
++
++static uint cs_dsc_recheck_ms = 2000;
++module_param(cs_dsc_recheck_ms, uint, 0644);
++MODULE_PARM_DESC(cs_dsc_recheck_ms,
++		 "BC-250: how long after clearing a CH7218 DSC error to read DP_DSC_STATUS again, in ms");
++
++static void cs_dsc_check_work_fn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(cs_dsc_check_work, cs_dsc_check_work_fn);
++
++/* Same serialisation as the relink state above. */
++static struct drm_connector *cs_dsc_check_connector;
++static bool cs_dsc_check_armed;
++static bool cs_dsc_check_cleared;	/* second read: the error was cleared */
++static unsigned long cs_dsc_relink_at;	/* jiffies of our last forced re-detect; 0 = none */
++
++static bool cs_dsc_stream_on_ch7218(const struct dc_stream_state *stream)
++{
++	const struct dc_link *link;
++
++	if (!stream || !stream->timing.flags.DSC)
++		return false;
++
++	link = stream->link;
++	if (!link || !link->dc || !link->dc->caps.dp_hdmi21_pcon_support)
++		return false;
++
++	/* branch_dev_name is int8_t[6], so this reads exactly the array. */
++	return link->dpcd_caps.branch_dev_id == BC250_DM_CH7218_BRANCH_DEV_ID &&
++	       !memcmp(link->dpcd_caps.branch_dev_name, "CH7218", 6);
++}
++
++/* Called with the new streams, next to cs_relink_arm_if_needed(). */
++static void cs_dsc_check_arm(struct drm_device *dev,
++			     const struct dc_commit_streams_params *params)
++{
++	struct drm_connector_list_iter iter;
++	struct drm_connector *connector;
++	struct dc_link *link = NULL;
++	int i;
++
++	if (!cs_dsc_check_ms)
++		return;
++
++	for (i = 0; i < params->stream_count; i++) {
++		if (cs_dsc_stream_on_ch7218(params->streams[i])) {
++			link = params->streams[i]->link;
++			break;
++		}
++	}
++	if (!link)
++		return;
++
++	drm_connector_list_iter_begin(dev, &iter);
++	drm_for_each_connector_iter(connector, &iter) {
++		struct amdgpu_dm_connector *aconnector;
++
++		if (connector->connector_type == DRM_MODE_CONNECTOR_WRITEBACK)
++			continue;
++
++		aconnector = to_amdgpu_dm_connector(connector);
++		if (aconnector->dc_link != link || aconnector->mst_root)
++			continue;
++
++		cs_dsc_check_connector = connector;
++		cs_dsc_check_armed = true;
++		break;
++	}
++	drm_connector_list_iter_end(&iter);
++}
++
++/* After hw_done, next to cs_relink_schedule_if_armed(). */
++static void cs_dsc_check_schedule_if_armed(void)
++{
++	if (!cs_dsc_check_armed)
++		return;
++
++	cs_dsc_check_armed = false;
++	cs_dsc_check_cleared = false;
++	mod_delayed_work(system_wq, &cs_dsc_check_work,
++			 msecs_to_jiffies(cs_dsc_check_ms));
++}
++
++static void cs_dsc_check_work_fn(struct work_struct *work)
++{
++	struct drm_connector *connector = cs_dsc_check_connector;
++	struct amdgpu_dm_connector *aconnector;
++	struct drm_dp_aux *aux;
++	bool recent;
++	u8 enable, status;
++
++	if (!connector || !cs_dsc_check_ms)
++		return;
++
++	/* A re-detect is already on its way; it brings its own check. */
++	if (cs_relink_running || cs_relink_armed)
++		return;
++
++	aconnector = to_amdgpu_dm_connector(connector);
++	if (!aconnector->dc_link || aconnector->mst_root ||
++	    amdgpu_in_reset(drm_to_adev(connector->dev)))
++		return;
++
++	aux = &aconnector->dm_dp_aux.aux;
++	if (drm_dp_dpcd_readb(aux, DP_DSC_ENABLE, &enable) != 1 ||
++	    !(enable & DP_DECOMPRESSION_EN)) {
++		if (cs_relink_debug)
++			pr_info("bc250 dsc check: DSC not enabled at the converter, nothing to check\n");
++		cs_dsc_check_cleared = false;
++		return;
++	}
++
++	if (drm_dp_dpcd_readb(aux, BC250_DP_DSC_STATUS, &status) != 1) {
++		pr_info("bc250 dsc check: DP_DSC_STATUS read failed\n");
++		cs_dsc_check_cleared = false;
++		return;
++	}
++	status &= BC250_DP_DSC_STATUS_ERRORS;
++
++	if (!status) {
++		if (cs_dsc_check_cleared || cs_relink_debug)
++			pr_info("bc250 dsc check: DSC status clean%s\n",
++				cs_dsc_check_cleared ? " after clearing" : "");
++		cs_dsc_check_cleared = false;
++		return;
++	}
++
++	if (!cs_dsc_check_cleared) {
++		pr_info("bc250 dsc check: converter reports DSC error 0x%02x, clearing it and reading again in %u ms\n",
++			status, cs_dsc_recheck_ms);
++		drm_dp_dpcd_writeb(aux, BC250_DP_DSC_STATUS, status);
++		cs_dsc_check_cleared = true;
++		schedule_delayed_work(&cs_dsc_check_work,
++				      msecs_to_jiffies(cs_dsc_recheck_ms));
++		return;
++	}
++	cs_dsc_check_cleared = false;
++
++	recent = cs_dsc_relink_at &&
++		 time_before(jiffies, cs_dsc_relink_at +
++				      msecs_to_jiffies(BC250_DSC_RELINK_WINDOW_MS));
++	if (recent) {
++		pr_warn("bc250 dsc check: DSC error 0x%02x is back after the re-detect, giving up until the next modeset\n",
++			status);
++		cs_dsc_relink_at = 0;
++		return;
++	}
++
++	if (cs_relink_last_run &&
++	    time_before(jiffies, cs_relink_last_run +
++				 msecs_to_jiffies(cs_relink_cooldown_ms))) {
++		pr_info("bc250 dsc check: DSC error 0x%02x persists, but a re-detect ran less than %u ms ago\n",
++			status, cs_relink_cooldown_ms);
++		return;
++	}
++
++	pr_info("bc250 dsc check: DSC error 0x%02x persists after clearing, forcing a re-detect\n",
++		status);
++	cs_dsc_relink_at = jiffies ? jiffies : 1;
++	cs_relink_connector = connector;
++	cs_relink_is_boot_run = false;
++	cs_relink_running = true;
++	schedule_delayed_work(&cs_relink_work, 0);
++}
++
++
+ #include <media/cec-notifier.h>
+ #include <acpi/video.h>
+ 
+@@ -2927,6 +3130,8 @@
+ 	int i;
+ 
+ 	/* BC-250: the relink work holds a bare connector pointer. */
++	cancel_delayed_work_sync(&cs_dsc_check_work);
++	cs_dsc_check_connector = NULL;
+ 	cancel_delayed_work_sync(&cs_relink_work);
+ 	cs_relink_connector = NULL;
+ 	cs_relink_running = false;
+@@ -12005,6 +12210,8 @@
+ 	 * have lost the converter's HDMI side.
+ 	 */
+ 	cs_relink_arm_if_needed(dev, &params);
++	/* BC-250: and whether a CH7218 DSC enable needs checking (#40). */
++	cs_dsc_check_arm(dev, &params);
+ 
+ 	dm_enable_per_frame_crtc_master_sync(dc_state);
+ 	mutex_lock(&dm->dc_lock);
+@@ -12618,6 +12825,7 @@
+ 			continue;
+ 	/* BC-250: run the forced re-detect once the modeset locks are gone. */
+ 	cs_relink_schedule_if_armed();
++	cs_dsc_check_schedule_if_armed();
+ 
+ 
+ 		new_crtc_state = drm_atomic_get_new_crtc_state(state, &acrtc->base);

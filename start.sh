@@ -5957,9 +5957,9 @@ run_cec_menu() {
 # bc250-acpi-heal keeps it; install_acpi_fix re-adds it after rebuilding the master.
 # With this toolkit's software core unlock, any power-off (S3, S4, S5) resets the
 # core mask: after a sleep the board runs 6c/12t until the next reboot.
-SLEEP_RELEASE="v1.2.3"
-SLEEP_COMMIT="809a57c906b0ce617cf142216d88050a3fdfb36c"
-SLEEP_SHA256="aa25fd7d3948fc097156490ab19443c10d69620fbb15e56110c87e57fbcbdcf9"
+SLEEP_RELEASE="v1.2.4"
+SLEEP_COMMIT="aacdb903cda6059d15732fd330500ea23ad79329"
+SLEEP_SHA256="e3d9fa788460d60bbc47116f116df980fc17c7f965c6d30ab408e00fe754c5b8"
 SLEEP_DIR="/etc/bc250-sleep"
 SLEEP_DROPIN="/etc/systemd/system/systemd-suspend.service.d/bc250-sleep.conf"
 SLEEP_POWEROFF_DROPIN="/etc/systemd/system/systemd-poweroff.service.d/bc250-sleep.conf"
@@ -8089,6 +8089,40 @@ kyty_hlx_proton() {
 # first run of a new version. The nightly ships kytyps5-setup-helix-dlss.sh
 # without +x, which breaks --setup-helix-dlss and makes the first-start DLSS
 # setup skip silently — fix the mode on that copy (re-done after updates).
+# PS5 Pro shortcuts: a "(PS5 Pro)" twin of each KytyPS5-Native shortcut whose game has the
+# PS5 Pro bit, launched with --ps5-pro=<PSSR upscaler> (the fork's kytyps5-run.sh turns it into
+# Kyty's experimental --trinity). The originals are left as they are; remove drops only the twins.
+KYTY_PRO_PY="$SCRIPT_DIR/external/bc250-steamos/bc250-kyty-pro/kyty-pro-shortcuts.py"
+
+kyty_pro_shortcuts() {
+    print_step "KYTY" "PS5 Pro shortcuts (experimental PS5 Pro mode)"
+    local img; img=$(kyty_appimage)
+    [[ -n "$img" ]] || { print_error "KytyPS5-Native is not installed."; return 1; }
+    [[ "$(kyty_source)" == "$KYTY_FORK_REPO" ]] || print_warning "--ps5-pro needs the ${KYTY_FORK_REPO%%/*} fork's AppImage; MastaG's nightly ignores it."
+    if pgrep -x steam >/dev/null; then
+        print_error "Steam is running — it rewrites shortcuts.vdf from memory."
+        print_info  "Fully quit Steam (Desktop Mode: Steam → Exit), then re-run this option."
+        return 0
+    fi
+    local vdf; vdf=$(ls -1 "$REAL_HOME"/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null | head -n1 || true)
+    [[ -n "$vdf" ]] || { print_info "No shortcuts.vdf — add the games first (Sync PS5 games to Steam)."; return 0; }
+    echo -e "  ${DIM}  PS5 Pro mode is experimental: the game renders its Pro path, heavier on the GPU.${RESET}"
+    echo -e "  ${DIM}  PSSR upscaler: 1) Linear (default)  2) FSR  3) DLSS  r) remove the PS5 Pro shortcuts${RESET}"
+    local c pssr=Linear args=()
+    read -rp "  Choice [Enter = 1]: " c
+    case "$c" in
+        2) pssr=FSR ;;
+        3) pssr=DLSS ;;
+        r|R) args=(--remove) ;;
+    esac
+    [[ ${#args[@]} -gt 0 ]] || args=(--pssr "$pssr" --emu "$REAL_HOME/.local/share/KytyPS5-Native/appimage/kyty_emulator")
+    [[ -x "$REAL_HOME/.local/share/KytyPS5-Native/appimage/kyty_emulator" ]] || kyty_user_copy "$img"
+    print_info "Reading each game's param.json (a large .zar can take a minute)..."
+    runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" python3 -I "$KYTY_PRO_PY" --vdf "$vdf" "${args[@]}" || {
+        print_error "Steam shortcut writer failed."; return 1; }
+    print_success "Done. Start Steam again; the twins show as \"<game> (PS5 Pro)\" under Non-Steam games."
+}
+
 kyty_user_copy() {
     local img=$1
     local copy="$REAL_HOME/.local/share/KytyPS5-Native/appimage"
@@ -8439,6 +8473,7 @@ run_emulators_menu() {
         print_item "7" "Revert Lichii"               "Remove Lichii via upstream uninstaller"
         print_item "8" "EmuDeck Installer"           "Download official installer to Desktop (all other emulators)"
         print_item "9" "KytyPS5 Helix DLSS setup"    "One-time HLX DLSS build (FSR4 needs no setup)"
+        print_item "P" "KytyPS5 PS5 Pro shortcuts"   "\"(PS5 Pro)\" Steam shortcuts for Pro-capable games (experimental)"
         print_item "0" "Back" ""
         echo ""
         echo -e "  ${BOLD}${CYAN}═════════════════════════════════════════════════════════════════════${RESET}"
@@ -8454,6 +8489,7 @@ run_emulators_menu() {
             7) revert_lichii;         press_enter ;;
             8) install_emudeck;       press_enter ;;
             9) kyty_setup_helix_dlss; press_enter ;;
+            p|P) kyty_pro_shortcuts;  press_enter ;;
             0) return 0 ;;
             *)
                 print_error "Invalid selection: '$emu_choice'"

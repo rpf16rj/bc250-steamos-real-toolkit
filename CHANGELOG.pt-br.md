@@ -7,6 +7,45 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
+## v1.17.0 — 2026-12-17
+
+**GTA VI de volta aos 38–40 fps, modo PS5 Pro pela Steam e correção de imagem no adaptador CH7218.**
+
+### O que muda para você
+
+- **GTA VI mais rápido de novo.** Com o KytyPS5-Native atual do fork do toolkit, os presets de
+  desempenho voltaram para uma média de 38–40 fps no BC-250 (na v1.16.0 eram ~32). O jogo agora
+  pede 120 Hz sozinho, o que acerta o ritmo dos frames. Atualize o Kyty pelo menu Emuladores.
+- **Modo PS5 Pro pela Steam (experimental).** A nova opção Emuladores → P cria um segundo atalho,
+  "<jogo> (PS5 Pro)", para cada jogo do Kyty que tem suporte ao PS5 Pro (GTA VI e GT7 têm). Os
+  atalhos normais continuam. O modo Pro pesa mais na GPU e pode rodar mais lento ou nem rodar;
+  a mesma opção remove os atalhos Pro. Feche a Steam antes de usar.
+- **Sem blocos de ruído na imagem com adaptador CH7218** (DP→HDMI 2.1, 4K 120 Hz com DSC). Depois
+  de algumas reinicializações, o adaptador podia ficar mostrando quadrados de ruído; agora o
+  driver percebe e reconecta a tela sozinho.
+- **BC-250 Sleep atualizado** para a versão mais recente do superkeka.
+
+Depois de atualizar o toolkit, reinstale o Combined Fix (ele compila o driver na hora, leva
+alguns minutos) e reinicie. O KytyPS5-Native se atualiza pelo próprio menu do toolkit.
+
+### Detalhes técnicos
+
+- **BC-250 Sleep v1.2.4** (Extras → S): fixado no v1.2.4 do superkeka (com checksum). Os scripts
+  de sleep são os mesmos do v1.2.3; o pacote do plugin Decky agora informa o repositório dele.
+
+- **Atalhos PS5 Pro para o KytyPS5-Native** (Emuladores → P, experimental): cria um atalho
+  "<jogo> (PS5 Pro)" na Steam ao lado de cada jogo do Kyty cujo `param.json` tem o bit de PS5 Pro,
+  iniciado com `--ps5-pro` (o script do fork transforma isso no `--trinity` do Kyty, com upscaler
+  PSSR Linear, FSR ou DLSS). Os atalhos normais continuam; `r` na mesma opção remove os novos. A
+  Steam precisa estar fechada enquanto os atalhos são gravados.
+
+- **Correção do ruído DSC no CH7218** (Combined Fix com DSC, kernel 7.2.7): o patch 0029 do amdgpu
+  porta o 0046 do linux-cachyos-bc250 (#40). Depois de algumas reinicializações a quente, o
+  adaptador CH7218 (DP→HDMI 2.1) mostra blocos de ruído porque o decodificador DSC dele fica com
+  um erro. 2 s depois de cada troca de modo que liga o DSC, o driver lê o status DSC do adaptador;
+  um erro é limpo e lido de novo, e só um erro que volta força uma nova detecção (a mesma do
+  relink, com o intervalo mínimo dele). `amdgpu.cs_dsc_check_ms=0` desliga.
+
 ## v1.16.0 — 2026-12-17
 
 **GTA VI mais rápido e mais estável no KytyPS5-Native, e overclock mais seguro.**

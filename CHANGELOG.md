@@ -7,6 +7,45 @@ before the toolkit adopted numbered releases.
 
 🇧🇷 Prefere português? Leia o [CHANGELOG.pt-br.md](./CHANGELOG.pt-br.md).
 
+## v1.17.0 — 2026-12-17
+
+**GTA VI back at 38–40 fps, PS5 Pro mode from Steam, and a picture fix for the CH7218 adapter.**
+
+### What changes for you
+
+- **GTA VI is faster again.** With the toolkit fork's current KytyPS5-Native, the performance
+  presets are back at 38–40 fps on average on a BC-250 (~32 in v1.16.0). The game now asks for
+  120 Hz itself, which fixes its frame pacing. Update Kyty from the Emulators menu.
+- **PS5 Pro mode from Steam (experimental).** The new Emulators → P option adds a second shortcut,
+  "<game> (PS5 Pro)", for each Kyty game that supports the PS5 Pro (GTA VI and GT7 do). Your
+  normal shortcuts stay. Pro mode is heavier on the GPU and may run slower or not at all; the same
+  option removes the Pro shortcuts. Close Steam before using it.
+- **No more blocks of noise with a CH7218 adapter** (DP→HDMI 2.1, 4K 120 Hz with DSC). After some
+  reboots the adapter could keep showing squares of noise; the driver now notices and reconnects
+  the display by itself.
+- **BC-250 Sleep updated** to superkeka's latest release.
+
+After updating the toolkit, reinstall the Combined Fix (it builds the driver on the spot, a few
+minutes) and reboot. KytyPS5-Native updates from the toolkit's own menu.
+
+### Technical details
+
+- **BC-250 Sleep v1.2.4** (Extras → S): pinned to superkeka's v1.2.4 (checksum-verified). The
+  sleep scripts are unchanged from v1.2.3; the Decky plugin package now names its repository.
+
+- **PS5 Pro shortcuts for KytyPS5-Native** (Emulators → P, experimental): adds a "<game> (PS5 Pro)"
+  Steam shortcut next to each Kyty game whose `param.json` has the PS5 Pro bit, started with
+  `--ps5-pro` (the fork's run script turns it into Kyty's `--trinity`, with a Linear, FSR or DLSS
+  PSSR upscaler). The normal shortcuts stay; `r` in the same option removes the twins. Steam must
+  be closed while the shortcuts are written.
+
+- **CH7218 DSC noise fix** (Combined Fix with DSC, kernel 7.2.7): amdgpu patch 0029 ports
+  linux-cachyos-bc250 0046 (#40). After some warm reboots a CH7218 DP→HDMI 2.1 adapter shows
+  blocks of noise because its DSC decoder keeps an error. 2 s after each mode change that turns
+  DSC on, the driver reads the adapter's DSC status; an error is cleared and read again, and only
+  one that comes back forces a re-detect (same one as the relink, with its cooldown).
+  `amdgpu.cs_dsc_check_ms=0` turns it off.
+
 ## v1.16.0 — 2026-12-17
 
 **Faster, steadier GTA VI on KytyPS5-Native, and safer overclocking.**
