@@ -5957,9 +5957,9 @@ run_cec_menu() {
 # bc250-acpi-heal keeps it; install_acpi_fix re-adds it after rebuilding the master.
 # With this toolkit's software core unlock, any power-off (S3, S4, S5) resets the
 # core mask: after a sleep the board runs 6c/12t until the next reboot.
-SLEEP_RELEASE="v1.2.3"
-SLEEP_COMMIT="809a57c906b0ce617cf142216d88050a3fdfb36c"
-SLEEP_SHA256="aa25fd7d3948fc097156490ab19443c10d69620fbb15e56110c87e57fbcbdcf9"
+SLEEP_RELEASE="v1.2.4"
+SLEEP_COMMIT="aacdb903cda6059d15732fd330500ea23ad79329"
+SLEEP_SHA256="e3d9fa788460d60bbc47116f116df980fc17c7f965c6d30ab408e00fe754c5b8"
 SLEEP_DIR="/etc/bc250-sleep"
 SLEEP_DROPIN="/etc/systemd/system/systemd-suspend.service.d/bc250-sleep.conf"
 SLEEP_POWEROFF_DROPIN="/etc/systemd/system/systemd-poweroff.service.d/bc250-sleep.conf"

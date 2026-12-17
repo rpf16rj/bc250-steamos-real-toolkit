@@ -9,6 +9,9 @@ before the toolkit adopted numbered releases.
 
 ## Unreleased
 
+- **BC-250 Sleep v1.2.4** (Extras → S): pinned to superkeka's v1.2.4 (checksum-verified). The
+  sleep scripts are unchanged from v1.2.3; the Decky plugin package now names its repository.
+
 - **PS5 Pro shortcuts for KytyPS5-Native** (Emulators → P, experimental): adds a "<game> (PS5 Pro)"
   Steam shortcut next to each Kyty game whose `param.json` has the PS5 Pro bit, started with
   `--ps5-pro` (the fork's run script turns it into Kyty's `--trinity`, with a Linear, FSR or DLSS

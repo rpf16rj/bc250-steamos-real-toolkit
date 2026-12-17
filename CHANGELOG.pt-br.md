@@ -9,6 +9,9 @@ como histórico datado de antes da adoção de versões numeradas.
 
 ## Não lançado
 
+- **BC-250 Sleep v1.2.4** (Extras → S): fixado no v1.2.4 do superkeka (com checksum). Os scripts
+  de sleep são os mesmos do v1.2.3; o pacote do plugin Decky agora informa o repositório dele.
+
 - **Atalhos PS5 Pro para o KytyPS5-Native** (Emuladores → P, experimental): cria um atalho
   "<jogo> (PS5 Pro)" na Steam ao lado de cada jogo do Kyty cujo `param.json` tem o bit de PS5 Pro,
   iniciado com `--ps5-pro` (o script do fork transforma isso no `--trinity` do Kyty, com upscaler
