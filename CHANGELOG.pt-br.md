@@ -9,6 +9,12 @@ como histórico datado de antes da adoção de versões numeradas.
 
 ## Não lançado
 
+- **Atalhos PS5 Pro para o KytyPS5-Native** (Emuladores → P, experimental): cria um atalho
+  "<jogo> (PS5 Pro)" na Steam ao lado de cada jogo do Kyty cujo `param.json` tem o bit de PS5 Pro,
+  iniciado com `--ps5-pro` (o script do fork transforma isso no `--trinity` do Kyty, com upscaler
+  PSSR Linear, FSR ou DLSS). Os atalhos normais continuam; `r` na mesma opção remove os novos. A
+  Steam precisa estar fechada enquanto os atalhos são gravados.
+
 - **Correção do ruído DSC no CH7218** (Combined Fix com DSC, kernel 7.2.7): o patch 0029 do amdgpu
   porta o 0046 do linux-cachyos-bc250 (#40). Depois de algumas reinicializações a quente, o
   adaptador CH7218 (DP→HDMI 2.1) mostra blocos de ruído porque o decodificador DSC dele fica com

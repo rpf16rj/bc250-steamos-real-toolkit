@@ -9,6 +9,12 @@ before the toolkit adopted numbered releases.
 
 ## Unreleased
 
+- **PS5 Pro shortcuts for KytyPS5-Native** (Emulators → P, experimental): adds a "<game> (PS5 Pro)"
+  Steam shortcut next to each Kyty game whose `param.json` has the PS5 Pro bit, started with
+  `--ps5-pro` (the fork's run script turns it into Kyty's `--trinity`, with a Linear, FSR or DLSS
+  PSSR upscaler). The normal shortcuts stay; `r` in the same option removes the twins. Steam must
+  be closed while the shortcuts are written.
+
 - **CH7218 DSC noise fix** (Combined Fix with DSC, kernel 7.2.7): amdgpu patch 0029 ports
   linux-cachyos-bc250 0046 (#40). After some warm reboots a CH7218 DP→HDMI 2.1 adapter shows
   blocks of noise because its DSC decoder keeps an error. 2 s after each mode change that turns
