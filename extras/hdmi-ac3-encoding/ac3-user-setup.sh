@@ -120,6 +120,25 @@ monitor.alsa.rules = [
         # Collect one AC3 frame (1536 samples) before starting playback,
         # else the a52 plugin EPIPEs on startup.
         api.alsa.start-delay = 1536
+        # The default output when nothing was chosen: above any USB device. A DS5
+        # Bridge (or a DualSense on USB) brings a USB sound card that otherwise wins
+        # in Game Mode, and Steam's UI sounds go to the controller instead of HDMI.
+        priority.session = 3000
+        priority.driver = 3000
+      }
+    }
+  }
+  {
+    matches = [
+      {
+        node.name = "~alsa_output.usb-Sony_Interactive_Entertainment_DualSense.*"
+      }
+    ]
+    actions = {
+      update-props = {
+        # Still selectable by hand (headphones on the controller), never the automatic default.
+        priority.session = 100
+        priority.driver = 100
       }
     }
   }

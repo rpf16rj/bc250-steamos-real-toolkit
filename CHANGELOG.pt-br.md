@@ -9,6 +9,11 @@ como histórico datado de antes da adoção de versões numeradas.
 
 ## Não lançado
 
+- **O áudio HDMI continua como saída padrão no Modo Jogo** (HDMI AC-3 Surround): o DS5 Bridge ou um
+  DualSense no USB trazem uma placa de som USB própria, que podia virar a saída padrão no Modo Jogo,
+  e o som da Steam ia para o controle. Agora a saída AC-3 sempre ganha, a menos que você escolha
+  outra à mão. Rode a instalação do AC-3 de novo para ganhar isso.
+
 - **Saídas AC-3 3.1 e 2.0** (HDMI AC-3 Surround): para 2 caixas + center + sub, ou só 2 caixas.
   Duas saídas novas, "AC-3 3.1 (front + center + sub)" e "AC-3 2.0 (stereo)", mandam o mesmo sinal
   Dolby Digital com os canais surround dos jogos misturados nas caixas da frente. Escolha uma nas

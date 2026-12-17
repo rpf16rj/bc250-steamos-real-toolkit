@@ -9,6 +9,11 @@ before the toolkit adopted numbered releases.
 
 ## Unreleased
 
+- **HDMI audio stays the default in Game Mode** (HDMI AC-3 Surround): a DS5 Bridge or a DualSense on
+  USB brings its own USB sound card, which could become the default output in Game Mode, so Steam's
+  sounds went to the controller. The AC-3 output now always wins unless you pick another output by
+  hand. Re-run the AC-3 install to get it.
+
 - **AC-3 3.1 and 2.0 outputs** (HDMI AC-3 Surround): for 2 speakers + center + sub, or 2 speakers.
   Two new outputs, "AC-3 3.1 (front + center + sub)" and "AC-3 2.0 (stereo)", feed the same Dolby
   Digital stream with the games' surround channels mixed into the front speakers. Pick one in
