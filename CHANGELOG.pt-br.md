@@ -7,28 +7,7 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
-## v1.17.0 — 2026-12-17
-
-**GTA VI de volta aos 38–40 fps, modo PS5 Pro pela Steam e correção de imagem no adaptador CH7218.**
-
-### O que muda para você
-
-- **GTA VI mais rápido de novo.** Com o KytyPS5-Native atual do fork do toolkit, os presets de
-  desempenho voltaram para uma média de 38–40 fps no BC-250 (na v1.16.0 eram ~32). O jogo agora
-  pede 120 Hz sozinho, o que acerta o ritmo dos frames. Atualize o Kyty pelo menu Emuladores.
-- **Modo PS5 Pro pela Steam (experimental).** A nova opção Emuladores → P cria um segundo atalho,
-  "<jogo> (PS5 Pro)", para cada jogo do Kyty que tem suporte ao PS5 Pro (GTA VI e GT7 têm). Os
-  atalhos normais continuam. O modo Pro pesa mais na GPU e pode rodar mais lento ou nem rodar;
-  a mesma opção remove os atalhos Pro. Feche a Steam antes de usar.
-- **Sem blocos de ruído na imagem com adaptador CH7218** (DP→HDMI 2.1, 4K 120 Hz com DSC). Depois
-  de algumas reinicializações, o adaptador podia ficar mostrando quadrados de ruído; agora o
-  driver percebe e reconecta a tela sozinho.
-- **BC-250 Sleep atualizado** para a versão mais recente do superkeka.
-
-Depois de atualizar o toolkit, reinstale o Combined Fix (ele compila o driver na hora, leva
-alguns minutos) e reinicie. O KytyPS5-Native se atualiza pelo próprio menu do toolkit.
-
-### Detalhes técnicos
+## Não lançado
 
 - **BC-250 Sleep v1.2.4** (Extras → S): fixado no v1.2.4 do superkeka (com checksum). Os scripts
   de sleep são os mesmos do v1.2.3; o pacote do plugin Decky agora informa o repositório dele.
