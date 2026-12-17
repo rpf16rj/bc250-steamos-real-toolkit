@@ -7,7 +7,30 @@ before the toolkit adopted numbered releases.
 
 🇧🇷 Prefere português? Leia o [CHANGELOG.pt-br.md](./CHANGELOG.pt-br.md).
 
-## Unreleased
+## v1.16.0 — 2026-12-17
+
+**Faster, steadier GTA VI on KytyPS5-Native, and safer overclocking.**
+
+### What changes for you
+
+- **GTA VI runs better.** On a BC-250, the performance presets reached ~40 fps on average with
+  the new "window map", and the current Kyty build sits around 32 fps with far fewer stutters.
+  To get it, reinstall the **Combined Fix** (or GFX1013 Fix) from the toolkit, install the
+  **Game Tune** (Extras → T) and reboot.
+- **Fewer "exit 70" crashes in Kyty.** The Game Tune now allows the memory Kyty needs to lock
+  for the GPU and keeps the system from moving that memory mid-game.
+- **Game Tune works for every game.** It used to be Kyty-only. Now, whenever a game starts from
+  Steam, the CPU switches to performance mode and memory is tuned for gaming; everything goes
+  back to normal when you close the game.
+- **Safer GPU overclocking.** Applying an overclock no longer runs the new clock on the old,
+  lower voltage for a moment. The same goes for the overclock that is re-applied after sleep.
+- **Several video-driver stability fixes** from MastaG (rare crashes when the driver unloads,
+  HDR10+ with more than one display, and more).
+
+After updating the toolkit, reinstall the Combined Fix (it builds the driver on the spot, a few
+minutes) and reboot. KytyPS5-Native updates from the toolkit's own menu.
+
+### Technical details
 
 - **Safer overclock commits** (Combined / GFX1013 Fix, kernel 7.2.7): amdgpu patch 0028 ports
   linux-cachyos-bc250 0010 (kalpakprod, 2026-12-16). Committing a GPU clock and voltage no longer

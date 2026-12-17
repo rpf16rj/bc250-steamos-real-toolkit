@@ -7,7 +7,31 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
-## Não lançado
+## v1.16.0 — 2026-12-17
+
+**GTA VI mais rápido e mais estável no KytyPS5-Native, e overclock mais seguro.**
+
+### O que muda para você
+
+- **GTA VI roda melhor.** Nos testes no BC-250, os presets de desempenho chegaram a ~40 fps de
+  média com o novo "window map", e a versão atual do Kyty fica perto de 32 fps com bem menos
+  travadinhas (stutter). Para ganhar isso, reinstale o **Combined Fix** (ou GFX1013 Fix) pelo
+  toolkit, instale o **Game Tune** (Extras → T) e reinicie.
+- **Menos fechamentos do Kyty com "exit 70".** O Game Tune agora libera a memória que o Kyty
+  precisa travar para a GPU e evita que o sistema mova essa memória no meio do jogo.
+- **Game Tune vale para qualquer jogo.** Antes era só para o Kyty. Agora, sempre que um jogo
+  abre pela Steam, a CPU vai para o modo desempenho e a memória é ajustada para jogos; tudo
+  volta ao normal quando você fecha o jogo.
+- **Overclock da GPU mais seguro.** Ao aplicar um overclock, a placa não passa mais por um
+  instante em que o clock novo roda com a voltagem antiga, mais baixa. Isso também vale quando
+  o overclock é reaplicado depois de suspender o sistema.
+- **Várias correções de estabilidade no driver de vídeo** vindas do MastaG (travamentos raros
+  ao desligar o driver, HDR10+ com mais de uma tela, e outras).
+
+Depois de atualizar o toolkit, reinstale o Combined Fix (ele compila o driver na hora, leva
+alguns minutos) e reinicie. O KytyPS5-Native se atualiza pelo próprio menu do toolkit.
+
+### Detalhes técnicos
 
 - **Overclock aplicado com segurança** (Combined / GFX1013 Fix, kernel 7.2.7): o patch 0028 do
   amdgpu porta o 0010 do linux-cachyos-bc250 (kalpakprod, 16/12/2026). Ao aplicar clock e voltagem
