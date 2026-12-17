@@ -1,0 +1,1638 @@
+From: rpf16rj
+Subject: [PATCH] drm/amdgpu: BC-250 window map (linux-cachyos-bc250 0044), amdgpu.ko only
+
+Port of MastaG/erewego's linux-cachyos-bc250 0044-bc250-amdgpu-window-map to
+Valve's 7.2.7 amdgpu (on top of the toolkit's 0001-0022):
+DRM_IOCTL_AMDGPU_BC250_WINMAP (0x5B), windows whose CPU and GPU mappings of
+GEM pieces change in batches of up to 4096 ops, used by KytyPS5-Native's
+KYTY_AMM_WINMAP / KYTY_DMEM_WINMAP. Contract in amdgpu_drm.h, as upstream.
+
+Differences from upstream:
+ - No 0043 (vmlinux exports): the CPU zaps of a batch are coalesced
+   (struct winmap_zap: adjacent or overlapping ranges become one exported
+   zap_special_vma_range(), one TLB flush each; a pending range is zapped
+   before PTEs are written inside it). amdgpu.bc250_winmap_zaps counts them.
+ - No opt-in one-SDMA-job page-table batch (bc250_winmap_onejob and its
+   amdgpu_vm.c/amdgpu_vm_sdma.c changes): each range is its own job, as
+   upstream's default. amdgpu_vm.c is unchanged.
+ - Valve 7.2.7 API: amdgpu_bo_pin(bo, NULL, domain),
+   amdgpu_vm_update_pdes(ctx, false), vm->last_tlb_flush.
+amdgpu.bc250_winmap stays 0 by default (QUERY reports enabled 0, Kyty keeps
+its old path); the toolkit's game tune sets it while Kyty runs.
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/Makefile b/drivers/gpu/drm/amd/amdgpu/Makefile
+index ba80542..9ec4d86 100644
+--- a/drivers/gpu/drm/amd/amdgpu/Makefile
++++ b/drivers/gpu/drm/amd/amdgpu/Makefile
+@@ -55,7 +55,7 @@ amdgpu-y += amdgpu_device.o amdgpu_reg_access.o amdgpu_doorbell_mgr.o amdgpu_kms
+ 	amdgpu_atombios.o atombios_crtc.o amdgpu_connectors.o \
+ 	atom.o amdgpu_fence.o amdgpu_ttm.o amdgpu_object.o amdgpu_gart.o \
+ 	amdgpu_encoders.o amdgpu_display.o amdgpu_i2c.o \
+-	amdgpu_gem.o amdgpu_ring.o \
++	amdgpu_gem.o amdgpu_bc250_winmap.o amdgpu_ring.o \
+ 	amdgpu_cs.o amdgpu_bios.o amdgpu_benchmark.o \
+ 	atombios_dp.o amdgpu_afmt.o amdgpu_trace_points.o \
+ 	atombios_encoders.o amdgpu_sa.o atombios_i2c.o \
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu.h b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+index 3b6bcd0..0219b47 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+@@ -462,6 +462,9 @@ struct amdgpu_fpriv {
+ 
+ 	/** GPU partition selection */
+ 	uint32_t		xcp_id;
++
++	/** BC-250 window maps (amdgpu_bc250_winmap.c), NULL until used */
++	struct amdgpu_bc250_winmap_file *bc250_winmap;
+ };
+ 
+ int amdgpu_file_to_fpriv(struct file *filp, struct amdgpu_fpriv **fpriv);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_bc250_winmap.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_bc250_winmap.c
+new file mode 100644
+index 0000000..6774628
+--- /dev/null
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_bc250_winmap.c
+@@ -0,0 +1,1280 @@
++// SPDX-License-Identifier: MIT
++/*
++ * BC-250: batched CPU and GPU window mappings, DRM_IOCTL_AMDGPU_BC250_WINMAP.
++ *
++ * The user-visible contract is in include/uapi/drm/amdgpu_drm.h. In short: a
++ * window is one fixed address range, mapped for the CPU by a single VMA of the
++ * render node and in the file's GPU VM at the same addresses. A batch of ops
++ * maps pieces of GEM objects into it, or unmaps them, on both sides at once,
++ * with one CPU TLB flush and one GPU TLB flush for the whole batch.
++ *
++ * State, per window (struct amdgpu_bc250_window):
++ *  - mt: maple tree indexed by CPU page number, one entry per mapped range,
++ *    pointing at the piece the range belongs to. A later op that maps or
++ *    unmaps part of a piece splits its range; the fragments keep pointing at
++ *    the same piece, which counts its live pages and goes when they reach 0.
++ *    The tree is the truth: the page tables only ever map what it says, and a
++ *    fault where it has an entry installs that page (fault handler).
++ *  - bos: one amdgpu_bc250_wbo per GEM object with live CPU pieces, holding a
++ *    reference and one pin (GTT) of the object. The pin keeps the pages
++ *    behind the CPU entries in place: no eviction, move or swap can change
++ *    them while they are mapped, so nothing has to be invalidated from
++ *    eviction or move paths, and there is no lock order with them.
++ *
++ * Locking, outer to inner: mmap_lock (read in a batch, write at mmap/munmap),
++ * then win->lock, then the VM root reservation (drm_exec). The fault handler
++ * runs under the mmap lock or the VMA lock and takes win->lock, so it waits
++ * for a batch in flight and then sees its result. The ops are copied from
++ * user space before any lock is taken.
++ *
++ * A batch (winmap_batch):
++ *  1. validate all ops; nothing changes on error.
++ *  2. lock the root PD; look up the bo_va of each MAP; pin the objects new to
++ *     the window (limit checked). Nothing visible changes on error.
++ *  3. GPU: amdgpu_vm_bo_replace_map / _clear_mappings per op (as GEM_VA
++ *     REPLACE / CLEAR), then one clear_freed, one bo_update per bo_va
++ *     touched, update_pdes, with vm->bc250_defer_flush set so the page table
++ *     updates skip their TLB flushes (patch 0032), and amdgpu_vm_bc250_settle
++ *     pays the one flush owed. The fence goes to the timeline as GEM_VA does.
++ *  4. CPU: zaps coalesced (struct winmap_zap; 0043 not needed); per op the
++ *     tree is updated, the old range zapped into the gather
++ *     (coalesced zap_special_vma_range, see struct winmap_zap) and the new piece's PTEs written
++ *     (apply_to_page_range). One TLB flush per coalesced zapped range.
++ *  5. objects whose last CPU piece went are unpinned and released, after 4.
++ *
++ * x86 only: the CPU side relies on PAGE_SIZE == AMDGPU_GPU_PAGE_SIZE and on
++ * writing new PTEs over just-zapped ones before the flush, which needs no
++ * break-before-make on x86.
++ */
++
++#include <linux/dma-fence-unwrap.h>
++#include <linux/hashtable.h>
++#include <linux/highmem.h>
++#include <linux/maple_tree.h>
++#include <linux/mm.h>
++#include <linux/mmap_lock.h>
++#include <linux/module.h>
++#include <linux/overflow.h>
++#include <linux/sort.h>
++#include <linux/uaccess.h>
++
++#include <drm/amdgpu_drm.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_exec.h>
++#include <drm/drm_file.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_syncobj.h>
++#include <drm/drm_vma_manager.h>
++#include <drm/ttm/ttm_tt.h>
++
++#include "amdgpu.h"
++#include "amdgpu_gem.h"
++#include "amdgpu_vm.h"
++#include "amdgpu_bc250_winmap.h"
++
++#define WINMAP_MAX_WINDOWS	16
++#define WINMAP_MAX_OPS		4096
++#define WINMAP_MAX_SIZE		(64ULL << 30)
++/* mmap offsets: past the GEM fake offsets (drm_vma_manager), so
++ * unmap_mapping_range() on a BO never reaches a window. */
++#define WINMAP_PGOFF_BASE	0x20000000UL
++#define WINMAP_PGOFF_STRIDE	((unsigned long)(WINMAP_MAX_SIZE >> PAGE_SHIFT))
++#define WINMAP_BO_HASH_BITS	10
++
++static int amdgpu_bc250_winmap_enable;
++module_param_named(bc250_winmap, amdgpu_bc250_winmap_enable, int, 0644);
++MODULE_PARM_DESC(bc250_winmap,
++		 "BC-250: accept DRM_IOCTL_AMDGPU_BC250_WINMAP windows (1 = yes; 0 = QUERY reports enabled 0 and CREATE fails, existing windows keep working, default)");
++
++static unsigned int amdgpu_bc250_winmap_pin_mib = 12288;
++module_param_named(bc250_winmap_pin_mib, amdgpu_bc250_winmap_pin_mib, uint, 0644);
++MODULE_PARM_DESC(bc250_winmap_pin_mib,
++		 "BC-250: MiB of GEM objects one window may keep pinned for CPU pieces (default 12288; read at window creation)");
++
++static unsigned int amdgpu_bc250_winmap_max_ranges = 262144;
++module_param_named(bc250_winmap_max_ranges, amdgpu_bc250_winmap_max_ranges, uint, 0644);
++MODULE_PARM_DESC(bc250_winmap_max_ranges,
++		 "BC-250: CPU ranges one window may track (default 262144; read at window creation)");
++
++/* batches, ops, CPU pages mapped, CPU pages unmapped, faults served, bytes pinned */
++static atomic64_t amdgpu_bc250_winmap_stats[6];
++/* BC-250 toolkit: CPU TLB flushes of coalesced zaps (0043 would be one per batch). */
++static atomic64_t amdgpu_bc250_winmap_zaps;
++static int winmap_zaps_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%llu\n", (unsigned long long)atomic64_read(&amdgpu_bc250_winmap_zaps));
++}
++static const struct kernel_param_ops winmap_zaps_ops = { .get = winmap_zaps_get };
++module_param_cb(bc250_winmap_zaps, &winmap_zaps_ops, NULL, 0444);
++MODULE_PARM_DESC(bc250_winmap_zaps, "BC-250: CPU zaps (one TLB flush each) done by window-map batches");
++
++static int winmap_stats_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%lld,%lld,%lld,%lld,%lld,%lld\n",
++			  atomic64_read(&amdgpu_bc250_winmap_stats[0]),
++			  atomic64_read(&amdgpu_bc250_winmap_stats[1]),
++			  atomic64_read(&amdgpu_bc250_winmap_stats[2]),
++			  atomic64_read(&amdgpu_bc250_winmap_stats[3]),
++			  atomic64_read(&amdgpu_bc250_winmap_stats[4]),
++			  atomic64_read(&amdgpu_bc250_winmap_stats[5]));
++}
++
++static const struct kernel_param_ops winmap_stats_ops = {
++	.get = winmap_stats_get,
++};
++module_param_cb(bc250_winmap_stats, &winmap_stats_ops, NULL, 0444);
++MODULE_PARM_DESC(bc250_winmap_stats,
++		 "BC-250: window map batches,ops,cpu_pages_mapped,cpu_pages_unmapped,faults,bytes_pinned");
++
++/*
++ * BC-250 toolkit: upstream 0044's opt-in one-SDMA-job page-table batch
++ * (amdgpu.bc250_winmap_onejob, amdgpu_vm.c/amdgpu_vm_sdma.c) is not ported to
++ * Valve 7.2.7's amdgpu_vm_update_ctx: every mapping range is its own job, as
++ * upstream's default.
++ */
++
++/* One pinned GEM object of a window. */
++struct amdgpu_bc250_wbo {
++	struct hlist_node node;
++	struct list_head release;
++	struct amdgpu_bo *bo;
++	/* live pieces plus holds of the batch in flight */
++	unsigned long refs;
++};
++
++/* One mapped piece; its range in the tree may be split into fragments. */
++struct amdgpu_bc250_piece {
++	struct amdgpu_bc250_wbo *wbo;
++	unsigned long va_pfn;	/* CPU page number the piece started at */
++	pgoff_t bo_pgoff;	/* BO page at va_pfn */
++	unsigned long npages;	/* pages still mapped, over all fragments */
++	pgprot_t prot;
++	u32 cpu_prot;
++};
++
++struct amdgpu_bc250_window {
++	struct kref ref;
++	struct mutex lock;
++	struct maple_tree mt;		/* external lock: lock */
++	struct drm_device *ddev;
++	u32 id;
++	u64 va;
++	u64 size;
++	unsigned long pgoff;
++	struct vm_area_struct *vma;	/* the mapping, or NULL; under lock */
++	unsigned long nr_ranges;
++	unsigned long max_ranges;
++	u64 pinned;
++	u64 max_pinned;
++	DECLARE_HASHTABLE(bos, WINMAP_BO_HASH_BITS);
++};
++
++struct amdgpu_bc250_winmap_file {
++	struct mutex lock;
++	struct amdgpu_bc250_window *win[WINMAP_MAX_WINDOWS];
++};
++
++/* per-op state of a batch */
++struct winmap_aux {
++	struct drm_gem_object *gobj;
++	struct amdgpu_bo_va *bo_va;
++	struct amdgpu_bc250_wbo *wbo;
++};
++
++static inline bool winmap_op_cpu(const struct drm_amdgpu_bc250_winmap_op *op)
++{
++	return !(op->flags & AMDGPU_BC250_WINMAP_SKIP_CPU);
++}
++
++static inline bool winmap_op_gpu(const struct drm_amdgpu_bc250_winmap_op *op)
++{
++	return !(op->flags & AMDGPU_BC250_WINMAP_SKIP_GPU);
++}
++
++static inline u32 winmap_op_prot(const struct drm_amdgpu_bc250_winmap_op *op)
++{
++	return op->flags & AMDGPU_BC250_WINMAP_CPU_PROT_MASK;
++}
++
++/* ------------------------------------------------------------------------ */
++/* pinned objects */
++
++static struct amdgpu_bc250_wbo *winmap_wbo_find(struct amdgpu_bc250_window *win,
++						struct amdgpu_bo *bo)
++{
++	struct amdgpu_bc250_wbo *wbo;
++
++	hash_for_each_possible(win->bos, wbo, node, (unsigned long)bo)
++		if (wbo->bo == bo)
++			return wbo;
++	return NULL;
++}
++
++/* Root PD (and so @bo, always valid) reserved, win->lock held. */
++static struct amdgpu_bc250_wbo *winmap_wbo_hold(struct amdgpu_bc250_window *win,
++						struct amdgpu_bo *bo)
++{
++	struct amdgpu_bc250_wbo *wbo = winmap_wbo_find(win, bo);
++	u64 size = amdgpu_bo_size(bo);
++	struct ttm_tt *ttm;
++	int r;
++
++	if (wbo) {
++		wbo->refs++;
++		return wbo;
++	}
++
++	if (win->pinned + size > win->max_pinned)
++		return ERR_PTR(-ENOSPC);
++
++	wbo = kzalloc_obj(*wbo);
++	if (!wbo)
++		return ERR_PTR(-ENOMEM);
++
++	r = amdgpu_bo_pin(bo, NULL, AMDGPU_GEM_DOMAIN_GTT);
++	if (r) {
++		kfree(wbo);
++		return ERR_PTR(r);
++	}
++
++	ttm = bo->tbo.ttm;
++	if (bo->tbo.resource->mem_type != TTM_PL_TT || !ttm || !ttm->pages ||
++	    !ttm_tt_is_populated(ttm) || (ttm->page_flags & TTM_TT_FLAG_EXTERNAL)) {
++		amdgpu_bo_unpin(bo);
++		kfree(wbo);
++		return ERR_PTR(-EINVAL);
++	}
++
++	wbo->bo = amdgpu_bo_ref(bo);
++	wbo->refs = 1;
++	INIT_LIST_HEAD(&wbo->release);
++	hash_add(win->bos, &wbo->node, (unsigned long)bo);
++	win->pinned += size;
++	atomic64_add(size, &amdgpu_bc250_winmap_stats[5]);
++	return wbo;
++}
++
++/* win->lock held. The object is released by winmap_wbo_release() later,
++ * after the TLB flush that ends its last CPU entries. */
++static void winmap_wbo_put(struct amdgpu_bc250_window *win,
++			   struct amdgpu_bc250_wbo *wbo, struct list_head *rel)
++{
++	u64 size;
++
++	if (--wbo->refs)
++		return;
++
++	size = amdgpu_bo_size(wbo->bo);
++	hash_del(&wbo->node);
++	win->pinned -= size;
++	atomic64_sub(size, &amdgpu_bc250_winmap_stats[5]);
++	list_add_tail(&wbo->release, rel);
++}
++
++/* No win->lock or reservation needed (nor allowed: it reserves the BO). */
++static void winmap_wbo_release(struct list_head *rel)
++{
++	struct amdgpu_bc250_wbo *wbo, *tmp;
++
++	list_for_each_entry_safe(wbo, tmp, rel, release) {
++		struct amdgpu_bo *bo = wbo->bo;
++
++		if (!WARN_ON(amdgpu_bo_reserve(bo, true))) {
++			amdgpu_bo_unpin(bo);
++			amdgpu_bo_unreserve(bo);
++		}
++		amdgpu_bo_unref(&bo);
++		list_del(&wbo->release);
++		kfree(wbo);
++	}
++}
++
++/* ------------------------------------------------------------------------ */
++/* pieces and the tree */
++
++static void winmap_piece_sub(struct amdgpu_bc250_window *win,
++			     struct amdgpu_bc250_piece *p, unsigned long n,
++			     struct list_head *rel)
++{
++	if (WARN_ON(n > p->npages))
++		n = p->npages;
++	p->npages -= n;
++	if (p->npages)
++		return;
++	winmap_wbo_put(win, p->wbo, rel);
++	kfree(p);
++}
++
++static inline struct page *winmap_piece_page(struct amdgpu_bc250_piece *p,
++					     unsigned long pfn_idx)
++{
++	return p->wbo->bo->tbo.ttm->pages[p->bo_pgoff + (pfn_idx - p->va_pfn)];
++}
++
++/* Drop every piece; win->lock held, no CPU entries left (VMA gone). */
++static void winmap_drop_all(struct amdgpu_bc250_window *win, struct list_head *rel)
++{
++	struct amdgpu_bc250_piece *p;
++	MA_STATE(mas, &win->mt, 0, 0);
++
++	mas_for_each(&mas, p, ULONG_MAX)
++		winmap_piece_sub(win, p, mas.last - mas.index + 1, rel);
++	__mt_destroy(&win->mt);
++	win->nr_ranges = 0;
++}
++
++struct winmap_fill {
++	struct mm_struct *mm;
++	struct page **pages;
++	unsigned long va;
++	pgoff_t pgoff;
++	pgprot_t prot;
++	unsigned long done;
++};
++
++static int winmap_fill_pte(pte_t *pte, unsigned long addr, void *data)
++{
++	struct winmap_fill *f = data;
++	struct page *page = f->pages[f->pgoff + ((addr - f->va) >> PAGE_SHIFT)];
++
++	/* The range was zapped (or never mapped) just before. */
++	if (WARN_ON_ONCE(!pte_none(ptep_get(pte))))
++		return -EBUSY;
++	set_pte_at(f->mm, addr, pte,
++		   pte_mkspecial(pfn_pte(page_to_pfn(page), f->prot)));
++	f->done++;
++	return 0;
++}
++
++static pgprot_t winmap_prot(struct amdgpu_bo *bo, u32 cpu_prot)
++{
++	vm_flags_t flags = VM_SHARED | VM_READ;
++
++	if (cpu_prot & AMDGPU_BC250_WINMAP_CPU_WRITE)
++		flags |= VM_WRITE;
++	if (cpu_prot & AMDGPU_BC250_WINMAP_CPU_EXEC)
++		flags |= VM_EXEC;
++	/* caching of the TT pages (WB, or WC for CPU_GTT_USWC objects) */
++	return ttm_io_prot(&bo->tbo, bo->tbo.resource, vm_get_page_prot(flags));
++}
++
++/*
++ * BC-250 toolkit (Valve 7.2.7, amdgpu.ko only): linux-cachyos-bc250 0043 exports
++ * a batched zap into one mmu_gather from vmlinux, which a module cannot have on
++ * a stock kernel. Here the zaps of a batch are coalesced instead: adjacent or
++ * overlapping ranges become one zap_special_vma_range() (exported, one TLB
++ * flush each). A pending range is zapped before any PTE is written inside it,
++ * so new entries are never zapped and old ones never outlive the zap.
++ */
++struct winmap_zap {
++	struct vm_area_struct *vma;
++	unsigned long start, end;	/* [start, end); empty when start == end */
++	u64 zaps;
++};
++
++static void winmap_zap_flush(struct winmap_zap *z)
++{
++	if (z->start != z->end) {
++		zap_special_vma_range(z->vma, z->start, z->end - z->start);
++		z->zaps++;
++	}
++	z->start = z->end = 0;
++}
++
++static void winmap_zap_add(struct winmap_zap *z, struct vm_area_struct *vma,
++			   unsigned long start, unsigned long size)
++{
++	unsigned long end = start + size;
++
++	if (z->start != z->end && z->vma == vma && start <= z->end && end >= z->start) {
++		z->start = min(z->start, start);
++		z->end = max(z->end, end);
++		return;
++	}
++	winmap_zap_flush(z);
++	z->vma = vma;
++	z->start = start;
++	z->end = end;
++}
++
++/* Before PTEs are written into [start, start + size). */
++static void winmap_zap_before_fill(struct winmap_zap *z, unsigned long start,
++				   unsigned long size)
++{
++	if (z->start != z->end && start < z->end && start + size > z->start)
++		winmap_zap_flush(z);
++}
++
++/*
++ * CPU side of one op. win->lock and the mmap lock held, @tlb coalescing zaps.
++ * Only the tree update can fail, and then nothing of this op changed on the
++ * CPU side. A failure to write the PTEs is not one: the tree has the piece
++ * and the fault handler installs what is missing.
++ */
++static int winmap_cpu_op(struct amdgpu_bc250_window *win,
++			 struct vm_area_struct *vma, struct winmap_zap *tlb,
++			 const struct drm_amdgpu_bc250_winmap_op *op,
++			 struct amdgpu_bc250_wbo *wbo, struct list_head *rel,
++			 u64 *mapped, u64 *unmapped)
++{
++	unsigned long first = op->va >> PAGE_SHIFT;
++	unsigned long last = first + (op->size >> PAGE_SHIFT) - 1;
++	struct amdgpu_bc250_piece *p = NULL, *e;
++	unsigned long overlap = 0;
++	long delta;
++	int r;
++	MA_STATE(mas, &win->mt, first, last);
++	MA_STATE(walk, &win->mt, first, first);
++
++	if (op->op == AMDGPU_BC250_WINMAP_OP_MAP && winmap_op_prot(op)) {
++		p = kzalloc_obj(*p);
++		if (!p)
++			return -ENOMEM;
++		p->wbo = wbo;
++		p->va_pfn = first;
++		p->bo_pgoff = op->offset >> PAGE_SHIFT;
++		p->npages = last - first + 1;
++		p->cpu_prot = winmap_op_prot(op);
++		p->prot = winmap_prot(wbo->bo, p->cpu_prot);
++	}
++
++	r = mas_preallocate(&mas, p, GFP_KERNEL);
++	if (r) {
++		kfree(p);
++		return r;
++	}
++
++	/* The piece's hold on wbo (the batch holds one too, so refs > 0). */
++	if (p)
++		wbo->refs++;
++
++	/* Count what the store replaces; release what it ends. */
++	delta = p ? 1 : 0;
++	mas_for_each(&walk, e, last) {
++		unsigned long s = max(walk.index, first);
++		unsigned long l = min(walk.last, last);
++
++		delta--;
++		if (walk.index < first)
++			delta++;
++		if (walk.last > last)
++			delta++;
++		overlap += l - s + 1;
++		winmap_piece_sub(win, e, l - s + 1, rel);
++	}
++
++	mas_store_prealloc(&mas, p);
++	mas_destroy(&mas);
++	win->nr_ranges += delta;
++
++	if (overlap) {
++		winmap_zap_add(tlb, vma, op->va, op->size);
++		*unmapped += overlap;
++	}
++
++	if (p)
++		winmap_zap_before_fill(tlb, op->va, op->size);
++	if (p) {
++		struct winmap_fill f = {
++			.mm = vma->vm_mm,
++			.pages = wbo->bo->tbo.ttm->pages,
++			.va = op->va,
++			.pgoff = p->bo_pgoff,
++			.prot = p->prot,
++		};
++
++		apply_to_page_range(vma->vm_mm, op->va, op->size,
++				    winmap_fill_pte, &f);
++		*mapped += f.done;
++	}
++	return 0;
++}
++
++/* ------------------------------------------------------------------------ */
++/* the mapping */
++
++static vm_fault_t winmap_vm_fault(struct vm_fault *vmf)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct amdgpu_bc250_window *win = vma->vm_private_data;
++	unsigned long pfn_idx = vmf->address >> PAGE_SHIFT;
++	struct amdgpu_bc250_piece *p;
++	vm_fault_t ret = VM_FAULT_SIGSEGV;
++	int idx;
++
++	if (!drm_dev_enter(win->ddev, &idx))
++		return VM_FAULT_SIGBUS;
++
++	mutex_lock(&win->lock);
++	p = win->vma == vma ? mtree_load(&win->mt, pfn_idx) : NULL;
++	if (p &&
++	    !((vmf->flags & FAULT_FLAG_WRITE) &&
++	      !(p->cpu_prot & AMDGPU_BC250_WINMAP_CPU_WRITE)) &&
++	    !((vmf->flags & FAULT_FLAG_INSTRUCTION) &&
++	      !(p->cpu_prot & AMDGPU_BC250_WINMAP_CPU_EXEC))) {
++		ret = vmf_insert_pfn_prot(vma, vmf->address & PAGE_MASK,
++					  page_to_pfn(winmap_piece_page(p, pfn_idx)),
++					  p->prot);
++		atomic64_inc(&amdgpu_bc250_winmap_stats[4]);
++	}
++	mutex_unlock(&win->lock);
++	drm_dev_exit(idx);
++	return ret;
++}
++
++/* A write to a piece mapped read-only. */
++static vm_fault_t winmap_vm_pfn_mkwrite(struct vm_fault *vmf)
++{
++	return VM_FAULT_SIGSEGV;
++}
++
++static void winmap_free(struct kref *ref);
++
++static void winmap_vm_open(struct vm_area_struct *vma)
++{
++	struct amdgpu_bc250_window *win = vma->vm_private_data;
++
++	/*
++	 * Only mremap() gets here (copy_vma() before ->mremap refuses the move;
++	 * splits and fork() are refused or skipped). The copy is not win->vma,
++	 * so its close only drops this reference.
++	 */
++	kref_get(&win->ref);
++}
++
++static void winmap_vm_close(struct vm_area_struct *vma)
++{
++	struct amdgpu_bc250_window *win = vma->vm_private_data;
++	LIST_HEAD(rel);
++
++	/* munmap() and exit have zapped and flushed the entries by now. */
++	mutex_lock(&win->lock);
++	if (win->vma == vma) {
++		winmap_drop_all(win, &rel);
++		win->vma = NULL;
++	}
++	mutex_unlock(&win->lock);
++	winmap_wbo_release(&rel);
++	kref_put(&win->ref, winmap_free);
++}
++
++static int winmap_vm_may_split(struct vm_area_struct *vma, unsigned long addr)
++{
++	return -EINVAL;
++}
++
++static int winmap_vm_mremap(struct vm_area_struct *vma)
++{
++	return -EINVAL;
++}
++
++static int winmap_vm_mprotect(struct vm_area_struct *vma, unsigned long start,
++			      unsigned long end, unsigned long newflags)
++{
++	return -EACCES;
++}
++
++/* ptrace and /proc/pid/mem: one page at a time, through the kernel map. */
++static int winmap_vm_access(struct vm_area_struct *vma, unsigned long addr,
++			    void *buf, int len, int write)
++{
++	struct amdgpu_bc250_window *win = vma->vm_private_data;
++	unsigned long offset = offset_in_page(addr);
++	struct amdgpu_bc250_piece *p;
++	void *kaddr;
++
++	len = min_t(int, len, PAGE_SIZE - offset);
++
++	mutex_lock(&win->lock);
++	p = win->vma == vma ? mtree_load(&win->mt, addr >> PAGE_SHIFT) : NULL;
++	if (!p) {
++		mutex_unlock(&win->lock);
++		return -EIO;
++	}
++	kaddr = kmap_local_page(winmap_piece_page(p, addr >> PAGE_SHIFT));
++	if (write)
++		memcpy(kaddr + offset, buf, len);
++	else
++		memcpy(buf, kaddr + offset, len);
++	kunmap_local(kaddr);
++	mutex_unlock(&win->lock);
++	return len;
++}
++
++static const struct vm_operations_struct winmap_vm_ops = {
++	.open = winmap_vm_open,
++	.close = winmap_vm_close,
++	.may_split = winmap_vm_may_split,
++	.mremap = winmap_vm_mremap,
++	.mprotect = winmap_vm_mprotect,
++	.fault = winmap_vm_fault,
++	.pfn_mkwrite = winmap_vm_pfn_mkwrite,
++	.access = winmap_vm_access,
++};
++
++/* ------------------------------------------------------------------------ */
++/* windows */
++
++static void winmap_free(struct kref *ref)
++{
++	struct amdgpu_bc250_window *win =
++		container_of(ref, struct amdgpu_bc250_window, ref);
++	LIST_HEAD(rel);
++
++	mutex_lock(&win->lock);
++	winmap_drop_all(win, &rel);
++	mutex_unlock(&win->lock);
++	winmap_wbo_release(&rel);
++	WARN_ON(!hash_empty(win->bos));
++	mutex_destroy(&win->lock);
++	kfree(win);
++}
++
++static struct amdgpu_bc250_window *winmap_get(struct amdgpu_fpriv *fpriv, u32 id)
++{
++	struct amdgpu_bc250_winmap_file *wf = READ_ONCE(fpriv->bc250_winmap);
++	struct amdgpu_bc250_window *win = NULL;
++
++	if (!wf || !id || id > WINMAP_MAX_WINDOWS)
++		return NULL;
++	mutex_lock(&wf->lock);
++	win = wf->win[id - 1];
++	if (win)
++		kref_get(&win->ref);
++	mutex_unlock(&wf->lock);
++	return win;
++}
++
++int amdgpu_bc250_mmap(struct file *filp, struct vm_area_struct *vma)
++{
++	struct drm_file *dfile = filp->private_data;
++	struct amdgpu_fpriv *fpriv;
++	struct amdgpu_bc250_window *win;
++	unsigned long rel;
++	int r = -EINVAL;
++
++	BUILD_BUG_ON(WINMAP_PGOFF_BASE <
++		     DRM_FILE_PAGE_OFFSET_START + DRM_FILE_PAGE_OFFSET_SIZE);
++
++	if (vma->vm_pgoff < WINMAP_PGOFF_BASE)
++		return drm_gem_mmap(filp, vma);
++
++	fpriv = dfile->driver_priv;
++	rel = vma->vm_pgoff - WINMAP_PGOFF_BASE;
++	if (!fpriv || rel % WINMAP_PGOFF_STRIDE ||
++	    rel / WINMAP_PGOFF_STRIDE >= WINMAP_MAX_WINDOWS)
++		return -EINVAL;
++
++	win = winmap_get(fpriv, rel / WINMAP_PGOFF_STRIDE + 1);
++	if (!win)
++		return -EINVAL;
++
++	if (vma->vm_start != win->va || vma->vm_end - vma->vm_start != win->size ||
++	    !(vma->vm_flags & VM_SHARED))
++		goto out_put;
++
++	mutex_lock(&win->lock);
++	if (win->vma) {
++		mutex_unlock(&win->lock);
++		r = -EBUSY;
++		goto out_put;
++	}
++	win->vma = vma;
++	mutex_unlock(&win->lock);
++
++	vm_flags_set(vma, VM_PFNMAP | VM_IO | VM_DONTEXPAND | VM_DONTDUMP |
++			  VM_DONTCOPY);
++	vma->vm_ops = &winmap_vm_ops;
++	vma->vm_private_data = win;	/* the reference from winmap_get() */
++	return 0;
++
++out_put:
++	kref_put(&win->ref, winmap_free);
++	return r;
++}
++
++static struct amdgpu_bc250_winmap_file *winmap_file(struct amdgpu_fpriv *fpriv)
++{
++	struct amdgpu_bc250_winmap_file *wf = READ_ONCE(fpriv->bc250_winmap);
++
++	if (wf)
++		return wf;
++	wf = kzalloc_obj(*wf);
++	if (!wf)
++		return NULL;
++	mutex_init(&wf->lock);
++	if (cmpxchg(&fpriv->bc250_winmap, NULL, wf)) {
++		mutex_destroy(&wf->lock);
++		kfree(wf);
++		wf = READ_ONCE(fpriv->bc250_winmap);
++	}
++	return wf;
++}
++
++static int winmap_create(struct amdgpu_device *adev, struct amdgpu_fpriv *fpriv,
++			 struct drm_amdgpu_bc250_winmap_create *args)
++{
++	struct amdgpu_bc250_winmap_file *wf;
++	struct amdgpu_bc250_window *win;
++	u64 vm_size, end;
++	int i, slot = -1;
++
++	if (!READ_ONCE(amdgpu_bc250_winmap_enable) || !IS_ENABLED(CONFIG_X86) ||
++	    PAGE_SIZE != AMDGPU_GPU_PAGE_SIZE)
++		return -EOPNOTSUPP;
++
++	if (args->flags || args->reserved[0] || args->reserved[1] ||
++	    !args->size || args->size > WINMAP_MAX_SIZE ||
++	    !PAGE_ALIGNED(args->va) || !PAGE_ALIGNED(args->size) ||
++	    check_add_overflow(args->va, args->size, &end))
++		return -EINVAL;
++
++	/* the GPU VA checks of GEM_VA; the CPU ones come with mmap() */
++	vm_size = adev->vm_manager.max_pfn * AMDGPU_GPU_PAGE_SIZE -
++		  AMDGPU_VA_RESERVED_TOP;
++	if (args->va < AMDGPU_VA_RESERVED_BOTTOM || end > vm_size ||
++	    end > AMDGPU_GMC_HOLE_START)
++		return -EINVAL;
++
++	wf = winmap_file(fpriv);
++	if (!wf)
++		return -ENOMEM;
++
++	win = kzalloc_obj(*win);
++	if (!win)
++		return -ENOMEM;
++	kref_init(&win->ref);
++	mutex_init(&win->lock);
++	mt_init_flags(&win->mt, MT_FLAGS_LOCK_EXTERN);
++	mt_set_external_lock(&win->mt, &win->lock);
++	hash_init(win->bos);
++	win->ddev = adev_to_drm(adev);
++	win->va = args->va;
++	win->size = args->size;
++	win->max_ranges = READ_ONCE(amdgpu_bc250_winmap_max_ranges);
++	win->max_pinned = (u64)READ_ONCE(amdgpu_bc250_winmap_pin_mib) << 20;
++
++	mutex_lock(&wf->lock);
++	for (i = 0; i < WINMAP_MAX_WINDOWS; i++) {
++		struct amdgpu_bc250_window *o = wf->win[i];
++
++		if (!o) {
++			if (slot < 0)
++				slot = i;
++			continue;
++		}
++		if (args->va < o->va + o->size && o->va < end) {
++			slot = -EEXIST;
++			break;
++		}
++	}
++	if (slot >= 0) {
++		win->id = slot + 1;
++		win->pgoff = WINMAP_PGOFF_BASE + slot * WINMAP_PGOFF_STRIDE;
++		wf->win[slot] = win;
++	}
++	mutex_unlock(&wf->lock);
++
++	if (slot < 0) {
++		mutex_destroy(&win->lock);
++		kfree(win);
++		return slot == -EEXIST ? -EEXIST : -ENOSPC;
++	}
++
++	args->window = win->id;
++	args->mmap_offset = (u64)win->pgoff << PAGE_SHIFT;
++	return 0;
++}
++
++static int winmap_destroy(struct amdgpu_fpriv *fpriv,
++			  struct drm_amdgpu_bc250_winmap_destroy *args)
++{
++	struct amdgpu_bc250_winmap_file *wf = READ_ONCE(fpriv->bc250_winmap);
++	struct amdgpu_bc250_window *win = NULL;
++
++	if (args->pad || args->reserved[0] || args->reserved[1])
++		return -EINVAL;
++	if (!wf || !args->window || args->window > WINMAP_MAX_WINDOWS)
++		return -ENOENT;
++
++	mutex_lock(&wf->lock);
++	swap(win, wf->win[args->window - 1]);
++	mutex_unlock(&wf->lock);
++	if (!win)
++		return -ENOENT;
++	kref_put(&win->ref, winmap_free);
++	return 0;
++}
++
++void amdgpu_bc250_winmap_fini(struct amdgpu_fpriv *fpriv)
++{
++	struct amdgpu_bc250_winmap_file *wf = fpriv->bc250_winmap;
++	int i;
++
++	if (!wf)
++		return;
++	/* The mappings hold the file, so they are gone: this frees windows. */
++	for (i = 0; i < WINMAP_MAX_WINDOWS; i++)
++		if (wf->win[i])
++			kref_put(&wf->win[i]->ref, winmap_free);
++	mutex_destroy(&wf->lock);
++	kfree(wf);
++	fpriv->bc250_winmap = NULL;
++}
++
++/* ------------------------------------------------------------------------ */
++/* batches */
++
++#define WINMAP_GPU_MAP_FLAGS (AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | \
++			      AMDGPU_VM_PAGE_EXECUTABLE | AMDGPU_VM_MTYPE_MASK | \
++			      AMDGPU_VM_PAGE_NOALLOC)
++
++/* mmap lock and win->lock held; changes nothing but aux[].gobj */
++static int winmap_validate(struct amdgpu_bc250_window *win, struct drm_file *filp,
++			   struct amdgpu_vm *vm,
++			   const struct drm_amdgpu_bc250_winmap_op *ops,
++			   struct winmap_aux *aux, u32 n, u32 *fail_index,
++			   bool *need_cpu)
++{
++	struct vm_area_struct *vma = win->vma;
++	bool cpu_ok = vma && vma->vm_mm == current->mm;
++	struct drm_gem_object *last = NULL;
++	u32 last_handle = 0;
++	unsigned long ranges = 0;
++	u32 i;
++
++	*need_cpu = false;
++	for (i = 0; i < n; i++) {
++		const struct drm_amdgpu_bc250_winmap_op *op = &ops[i];
++		u32 prot = winmap_op_prot(op);
++		struct amdgpu_bo *bo;
++		u64 end;
++
++		*fail_index = i;
++		if (op->op != AMDGPU_BC250_WINMAP_OP_MAP &&
++		    op->op != AMDGPU_BC250_WINMAP_OP_UNMAP)
++			return -EINVAL;
++		if (op->flags & ~(AMDGPU_BC250_WINMAP_CPU_PROT_MASK |
++				  AMDGPU_BC250_WINMAP_SKIP_CPU |
++				  AMDGPU_BC250_WINMAP_SKIP_GPU))
++			return -EINVAL;
++		if (!winmap_op_cpu(op) && !winmap_op_gpu(op))
++			return -EINVAL;
++		if (!op->size || !PAGE_ALIGNED(op->va) || !PAGE_ALIGNED(op->size) ||
++		    op->va < win->va || op->size > win->size ||
++		    op->va - win->va > win->size - op->size)
++			return -EINVAL;
++
++		if (winmap_op_cpu(op)) {
++			if (!cpu_ok)
++				return -ENXIO;
++			*need_cpu = true;
++			ranges += 2;
++		}
++
++		if (op->op == AMDGPU_BC250_WINMAP_OP_UNMAP) {
++			if (prot || op->handle || op->offset ||
++			    (op->gpu_flags & ~AMDGPU_VM_PAGE_PRT) ||
++			    (!winmap_op_gpu(op) && op->gpu_flags))
++				return -EINVAL;
++			continue;
++		}
++
++		/* MAP */
++		if (op->gpu_flags & ~WINMAP_GPU_MAP_FLAGS ||
++		    (!winmap_op_gpu(op) && op->gpu_flags) ||
++		    (!winmap_op_cpu(op) && prot) ||
++		    (prot && !(prot & AMDGPU_BC250_WINMAP_CPU_READ)) ||
++		    !PAGE_ALIGNED(op->offset))
++			return -EINVAL;
++		if (prot) {
++			if ((prot & AMDGPU_BC250_WINMAP_CPU_WRITE) &&
++			    !(vma->vm_flags & VM_WRITE))
++				return -EACCES;
++			if ((prot & AMDGPU_BC250_WINMAP_CPU_EXEC) &&
++			    !(vma->vm_flags & VM_EXEC))
++				return -EACCES;
++		}
++
++		if (!last || op->handle != last_handle) {
++			last = drm_gem_object_lookup(filp, op->handle);
++			if (!last)
++				return -ENOENT;
++			last_handle = op->handle;
++			aux[i].gobj = last;
++		} else {
++			drm_gem_object_get(last);
++			aux[i].gobj = last;
++		}
++
++		bo = gem_to_amdgpu_bo(last);
++		if (check_add_overflow(op->offset, op->size, &end) ||
++		    end > amdgpu_bo_size(bo))
++			return -EINVAL;
++		if (!amdgpu_vm_is_bo_always_valid(vm, bo))
++			return -EINVAL;
++		if (prot && (bo->preferred_domains != AMDGPU_GEM_DOMAIN_GTT ||
++			     drm_gem_is_imported(last) ||
++			     amdgpu_ttm_tt_get_usermm(bo->tbo.ttm)))
++			return -EINVAL;
++	}
++
++	*fail_index = ~0u;
++	if (ranges > win->max_ranges - min(win->nr_ranges, win->max_ranges))
++		return -ENOSPC;
++	return 0;
++}
++
++/* Root PD reserved; changes nothing visible (pins only). */
++static int winmap_prepare(struct amdgpu_bc250_window *win, struct amdgpu_vm *vm,
++			  const struct drm_amdgpu_bc250_winmap_op *ops,
++			  struct winmap_aux *aux, u32 n, u32 *fail_index)
++{
++	u32 i;
++
++	for (i = 0; i < n; i++) {
++		const struct drm_amdgpu_bc250_winmap_op *op = &ops[i];
++		struct amdgpu_bo *bo;
++
++		if (op->op != AMDGPU_BC250_WINMAP_OP_MAP)
++			continue;
++		*fail_index = i;
++		bo = gem_to_amdgpu_bo(aux[i].gobj);
++		if (winmap_op_gpu(op)) {
++			aux[i].bo_va = amdgpu_vm_bo_find(vm, bo);
++			if (!aux[i].bo_va)
++				return -ENOENT;
++		}
++		if (winmap_op_cpu(op) && winmap_op_prot(op)) {
++			struct amdgpu_bc250_wbo *wbo = winmap_wbo_hold(win, bo);
++
++			if (IS_ERR(wbo))
++				return PTR_ERR(wbo);
++			aux[i].wbo = wbo;
++		}
++	}
++	*fail_index = ~0u;
++	return 0;
++}
++
++static int winmap_gpu_op(struct amdgpu_vm_update_ctx *ctx,
++			 struct amdgpu_fpriv *fpriv,
++			 const struct drm_amdgpu_bc250_winmap_op *op,
++			 struct winmap_aux *aux)
++{
++	if (op->op == AMDGPU_BC250_WINMAP_OP_MAP)
++		return amdgpu_vm_bo_replace_map(ctx, aux->bo_va, op->va,
++						op->offset, op->size,
++						op->gpu_flags);
++	if (op->gpu_flags & AMDGPU_VM_PAGE_PRT)
++		return amdgpu_vm_bo_replace_map(ctx, fpriv->prt_va, op->va, 0,
++						op->size, AMDGPU_VM_PAGE_PRT);
++	return amdgpu_vm_bo_clear_mappings(ctx, op->va, op->size);
++}
++
++static int winmap_ptr_cmp(const void *a, const void *b)
++{
++	unsigned long x = *(const unsigned long *)a;
++	unsigned long y = *(const unsigned long *)b;
++
++	return x < y ? -1 : x > y;
++}
++
++/*
++ * Page table updates for all ops at once, as amdgpu_gem_va_update_vm() does
++ * for one: errors are logged, not returned (the mappings stay invalid and the
++ * next CS or update writes them). Returns the fence to export.
++ */
++/*
++ * SDMA dw an op's page-table writes may take, to size the batch's one job:
++ * a few commands per 2 MiB (the old mapping's clear included) and, for system
++ * memory, the PTEs themselves, which the job carries. Only an estimate: a job
++ * that fills up is submitted and the batch goes on in a new one.
++ */
++static u64 winmap_op_ndw(const struct drm_amdgpu_bc250_winmap_op *op,
++			 const struct winmap_aux *aux)
++{
++	u64 n = 16 * ((op->size >> 21) + 2);
++	struct ttm_resource *res;
++
++	if (op->op != AMDGPU_BC250_WINMAP_OP_MAP || !aux->bo_va->base.bo)
++		return n;
++	n *= 2;
++	res = aux->bo_va->base.bo->tbo.resource;
++	if (res && (res->mem_type == TTM_PL_TT ||
++		    res->mem_type == AMDGPU_PL_PREEMPT))
++		n += 2 * (op->size >> AMDGPU_GPU_PAGE_SHIFT);
++	return n;
++}
++
++static struct dma_fence *winmap_gpu_update(struct amdgpu_vm_update_ctx *ctx,
++					   struct amdgpu_bo_va **bo_vas, u32 nbv,
++					   u64 ndw, struct amdgpu_bo_va *prt_va)
++{
++	struct amdgpu_vm *vm = ctx->vm;
++	struct dma_fence *fence;
++	u32 i;
++	int r;
++
++	if (!amdgpu_vm_ready(vm))
++		return dma_fence_get_stub();
++
++	/* each update skips its flush (unless it frees page tables) ... */
++	vm->bc250_defer_flush = true;
++	r = amdgpu_vm_clear_freed(ctx, &vm->last_update);
++	for (i = 0; !r && i < nbv; i++)
++		r = amdgpu_vm_bo_update(ctx, bo_vas[i], false);
++	if (!r)
++		r = amdgpu_vm_update_pdes(ctx, false);
++	vm->bc250_defer_flush = false;
++	/* ... and this is the one flush for the batch (and any owed before). */
++	amdgpu_vm_bc250_settle(ctx->adev, vm);
++
++	if (r && r != -ERESTARTSYS)
++		dev_warn_ratelimited(ctx->adev->dev,
++				     "bc250 winmap: page table update failed (%d)\n", r);
++
++	/*
++	 * All objects are always valid: their updates are in vm->last_update.
++	 * A PRT unmap's is in the PRT bo_va's last_pt_update (with a batch
++	 * open the same job, without one possibly a later one).
++	 */
++	fence = dma_fence_unwrap_merge(vm->last_update, vm->last_tlb_flush,
++				       prt_va->last_pt_update);
++	if (!fence) {
++		dma_fence_wait(vm->last_update, false);
++		dma_fence_wait(vm->last_tlb_flush, false);
++		dma_fence_wait(prt_va->last_pt_update, false);
++		fence = dma_fence_get_stub();
++	}
++	return fence;
++}
++
++static int winmap_batch(struct drm_device *dev, struct drm_file *filp,
++			struct drm_amdgpu_bc250_winmap_batch *args)
++{
++	struct amdgpu_device *adev = drm_to_adev(dev);
++	struct amdgpu_fpriv *fpriv = filp->driver_priv;
++	struct amdgpu_vm *vm = &fpriv->vm;
++	struct mm_struct *mm = current->mm;
++	struct drm_amdgpu_bc250_winmap_op *ops = NULL;
++	struct winmap_aux *aux = NULL;
++	struct amdgpu_bo_va **bo_vas = NULL;
++	struct amdgpu_bc250_window *win;
++	struct drm_syncobj *syncobj = NULL;
++	struct dma_fence_chain *chain = NULL;
++	struct amdgpu_vm_update_ctx ctx;
++	struct vm_area_struct *vma = NULL;
++	struct winmap_zap tlb = {};
++	struct drm_exec exec;
++	u32 n = args->num_ops, i, gpu_done, cpu_done, nbv = 0;
++	u64 mapped = 0, unmapped = 0, ndw = 0;
++	bool need_cpu;
++	LIST_HEAD(rel);
++	int r;
++
++	args->ops_done = 0;
++	args->fail_index = ~0u;
++	args->cpu_pages_mapped = 0;
++	args->cpu_pages_unmapped = 0;
++
++	if (args->flags & ~AMDGPU_VM_EXPLICIT_SYNC || !n || n > WINMAP_MAX_OPS ||
++	    args->reserved[0] || args->reserved[1])
++		return -EINVAL;
++	if (!mm)
++		return -EINVAL;
++
++	win = winmap_get(fpriv, args->window);
++	if (!win)
++		return -ENOENT;
++
++	ops = kvmalloc_array(n, sizeof(*ops), GFP_KERNEL);
++	aux = kvcalloc(n, sizeof(*aux), GFP_KERNEL);
++	bo_vas = kvmalloc_array(n + 1, sizeof(*bo_vas), GFP_KERNEL);
++	if (!ops || !aux || !bo_vas) {
++		r = -ENOMEM;
++		goto out_free;
++	}
++	if (copy_from_user(ops, u64_to_user_ptr(args->ops), n * sizeof(*ops))) {
++		r = -EFAULT;
++		goto out_free;
++	}
++
++	r = mmap_read_lock_killable(mm);
++	if (r)
++		goto out_free;
++	r = mutex_lock_killable(&win->lock);
++	if (r)
++		goto out_mmap;
++
++	r = winmap_validate(win, filp, vm, ops, aux, n, &args->fail_index,
++			    &need_cpu);
++	if (r)
++		goto out_unlock;
++	if (need_cpu)
++		vma = win->vma;
++
++	amdgpu_vm_update_ctx_init(&ctx, adev, vm);
++	ctx.explicit_sync_unmap = !!(args->flags & AMDGPU_VM_EXPLICIT_SYNC);
++
++	drm_exec_init(&exec, DRM_EXEC_INTERRUPTIBLE_WAIT, 0);
++	drm_exec_until_all_locked(&exec) {
++		r = amdgpu_vm_lock_pd(vm, &exec, 4);
++		drm_exec_retry_on_contention(&exec);
++		if (unlikely(r))
++			goto out_exec;
++	}
++
++	r = amdgpu_gem_update_timeline_node(filp, args->vm_timeline_syncobj_out,
++					    args->vm_timeline_point,
++					    &syncobj, &chain);
++	if (r)
++		goto out_exec;
++
++	r = winmap_prepare(win, vm, ops, aux, n, &args->fail_index);
++	if (r)
++		goto out_exec;
++
++	/* From here on what was applied stays applied. */
++	gpu_done = n;
++	for (i = 0; i < n; i++) {
++		int e;
++
++		if (!winmap_op_gpu(&ops[i]))
++			continue;
++		e = winmap_gpu_op(&ctx, fpriv, &ops[i], &aux[i]);
++		if (e) {
++			r = e;
++			gpu_done = i;
++			args->fail_index = i;
++			break;
++		}
++		if (ops[i].op == AMDGPU_BC250_WINMAP_OP_MAP)
++			bo_vas[nbv++] = aux[i].bo_va;
++		else if (ops[i].gpu_flags & AMDGPU_VM_PAGE_PRT)
++			bo_vas[nbv++] = fpriv->prt_va;
++		ndw += winmap_op_ndw(&ops[i], &aux[i]);
++	}
++
++	if (nbv > 1) {
++		u32 j = 0;
++
++		sort(bo_vas, nbv, sizeof(*bo_vas), winmap_ptr_cmp, NULL);
++		for (i = 1; i < nbv; i++)
++			if (bo_vas[i] != bo_vas[j])
++				bo_vas[++j] = bo_vas[i];
++		nbv = j + 1;
++	}
++
++	{
++		struct dma_fence *fence = winmap_gpu_update(&ctx, bo_vas, nbv, ndw,
++							    fpriv->prt_va);
++
++		if (syncobj) {
++			if (!args->vm_timeline_point) {
++				drm_syncobj_replace_fence(syncobj, fence);
++			} else {
++				drm_syncobj_add_point(syncobj, chain, fence,
++						      args->vm_timeline_point);
++				chain = NULL;
++			}
++		}
++		dma_fence_put(fence);
++	}
++
++	amdgpu_vm_update_ctx_fini(&ctx);
++	drm_exec_fini(&exec);
++
++	/* CPU side of the ops the GPU side has (or that skip it). */
++	cpu_done = gpu_done;
++	if (vma) {
++		for (i = 0; i < gpu_done; i++) {
++			int e;
++
++			if (!winmap_op_cpu(&ops[i]))
++				continue;
++			e = winmap_cpu_op(win, vma, &tlb, &ops[i], aux[i].wbo,
++					  &rel, &mapped, &unmapped);
++			if (e) {
++				r = e;
++				cpu_done = i;
++				args->fail_index = i;
++				break;
++			}
++		}
++		winmap_zap_flush(&tlb);
++		atomic64_add(tlb.zaps, &amdgpu_bc250_winmap_zaps);
++	}
++	args->ops_done = cpu_done;
++	args->cpu_pages_mapped = mapped;
++	args->cpu_pages_unmapped = unmapped;
++	if (r == -ERESTARTSYS)
++		r = -EINTR;	/* not restartable: part of it is done */
++
++	atomic64_inc(&amdgpu_bc250_winmap_stats[0]);
++	atomic64_add(cpu_done, &amdgpu_bc250_winmap_stats[1]);
++	atomic64_add(mapped, &amdgpu_bc250_winmap_stats[2]);
++	atomic64_add(unmapped, &amdgpu_bc250_winmap_stats[3]);
++	goto out_holds;
++
++out_exec:
++	amdgpu_vm_update_ctx_fini(&ctx);
++	drm_exec_fini(&exec);
++out_holds:
++	/* the batch's holds on pinned objects */
++	for (i = 0; i < n; i++)
++		if (aux[i].wbo)
++			winmap_wbo_put(win, aux[i].wbo, &rel);
++out_unlock:
++	mutex_unlock(&win->lock);
++out_mmap:
++	mmap_read_unlock(mm);
++	winmap_wbo_release(&rel);
++out_free:
++	dma_fence_chain_free(chain);
++	if (syncobj)
++		drm_syncobj_put(syncobj);
++	if (aux)
++		for (i = 0; i < n; i++)
++			drm_gem_object_put(aux[i].gobj);
++	kvfree(bo_vas);
++	kvfree(aux);
++	kvfree(ops);
++	kref_put(&win->ref, winmap_free);
++	return r;
++}
++
++int amdgpu_bc250_winmap_ioctl(struct drm_device *dev, void *data,
++			      struct drm_file *filp)
++{
++	struct drm_amdgpu_bc250_winmap *args = data;
++	struct amdgpu_fpriv *fpriv = filp->driver_priv;
++
++	if (args->pad)
++		return -EINVAL;
++
++	switch (args->op) {
++	case AMDGPU_BC250_WINMAP_QUERY: {
++		struct drm_amdgpu_bc250_winmap_query *q = &args->u.query;
++
++		memset(q, 0, sizeof(*q));
++		q->version = AMDGPU_BC250_WINMAP_VERSION;
++		q->enabled = READ_ONCE(amdgpu_bc250_winmap_enable) &&
++			     IS_ENABLED(CONFIG_X86) &&
++			     PAGE_SIZE == AMDGPU_GPU_PAGE_SIZE;
++		q->max_windows = WINMAP_MAX_WINDOWS;
++		q->max_ops = WINMAP_MAX_OPS;
++		q->max_size = WINMAP_MAX_SIZE;
++		q->max_pinned = (u64)READ_ONCE(amdgpu_bc250_winmap_pin_mib) << 20;
++		return 0;
++	}
++	case AMDGPU_BC250_WINMAP_CREATE:
++		return winmap_create(drm_to_adev(dev), fpriv, &args->u.create);
++	case AMDGPU_BC250_WINMAP_DESTROY:
++		return winmap_destroy(fpriv, &args->u.destroy);
++	case AMDGPU_BC250_WINMAP_BATCH:
++		return winmap_batch(dev, filp, &args->u.batch);
++	default:
++		return -EINVAL;
++	}
++}
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_bc250_winmap.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_bc250_winmap.h
+new file mode 100644
+index 0000000..0ef1910
+--- /dev/null
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_bc250_winmap.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * BC-250: batched CPU and GPU window mappings (DRM_IOCTL_AMDGPU_BC250_WINMAP).
++ * See amdgpu_bc250_winmap.c and include/uapi/drm/amdgpu_drm.h.
++ */
++#ifndef __AMDGPU_BC250_WINMAP_H__
++#define __AMDGPU_BC250_WINMAP_H__
++
++struct drm_device;
++struct drm_file;
++struct file;
++struct vm_area_struct;
++struct amdgpu_fpriv;
++
++int amdgpu_bc250_winmap_ioctl(struct drm_device *dev, void *data,
++			      struct drm_file *filp);
++int amdgpu_bc250_mmap(struct file *filp, struct vm_area_struct *vma);
++void amdgpu_bc250_winmap_fini(struct amdgpu_fpriv *fpriv);
++
++#endif
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index 9084328..b2791c0 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -47,6 +47,7 @@
+ 
+ #include "amdgpu.h"
+ #include "amdgpu_amdkfd.h"
++#include "amdgpu_bc250_winmap.h"
+ #include "amdgpu_dma_buf.h"
+ #include "amdgpu_drv.h"
+ #include "amdgpu_fdinfo.h"
+@@ -3164,7 +3165,7 @@ static const struct file_operations amdgpu_driver_kms_fops = {
+ 	.flush = amdgpu_flush,
+ 	.release = amdgpu_drm_release,
+ 	.unlocked_ioctl = amdgpu_drm_ioctl,
+-	.mmap = drm_gem_mmap,
++	.mmap = amdgpu_bc250_mmap,	/* drm_gem_mmap() but for window offsets */
+ 	.get_unmapped_area = amdgpu_get_unmapped_area,
+ 	.poll = drm_poll,
+ 	.read = drm_read,
+@@ -3214,6 +3215,7 @@ const struct drm_ioctl_desc amdgpu_ioctls_kms[] = {
+ 	DRM_IOCTL_DEF_DRV(AMDGPU_USERQ_SIGNAL, amdgpu_userq_signal_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(AMDGPU_USERQ_WAIT, amdgpu_userq_wait_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(AMDGPU_GEM_LIST_HANDLES, amdgpu_gem_list_handles_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(AMDGPU_BC250_WINMAP, amdgpu_bc250_winmap_ioctl, DRM_AUTH|DRM_RENDER_ALLOW),
+ };
+ 
+ static const struct drm_driver amdgpu_kms_driver = {
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+index 99aeae4..e8b66fc 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+@@ -89,7 +89,8 @@ free_memdup:
+ 	return ret;
+ }
+ 
+-static int
++/* also used by amdgpu_bc250_winmap.c */
++int
+ amdgpu_gem_update_timeline_node(struct drm_file *filp,
+ 				uint32_t syncobj_handle,
+ 				uint64_t point,
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.h
+index b558336..940d622 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.h
+@@ -26,6 +26,9 @@
+ #include <drm/amdgpu_drm.h>
+ #include <drm/drm_gem.h>
+ 
++struct drm_syncobj;
++struct dma_fence_chain;
++
+ /*
+  * GEM.
+  */
+@@ -63,6 +66,10 @@ int amdgpu_gem_mmap_ioctl(struct drm_device *dev, void *data,
+ 			  struct drm_file *filp);
+ int amdgpu_gem_wait_idle_ioctl(struct drm_device *dev, void *data,
+ 			      struct drm_file *filp);
++int amdgpu_gem_update_timeline_node(struct drm_file *filp,
++				    uint32_t syncobj_handle, uint64_t point,
++				    struct drm_syncobj **syncobj,
++				    struct dma_fence_chain **chain);
+ int amdgpu_gem_va_ioctl(struct drm_device *dev, void *data,
+ 			  struct drm_file *filp);
+ int amdgpu_gem_op_ioctl(struct drm_device *dev, void *data,
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c
+index 108eaf1..84acc35 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c
+@@ -47,6 +47,7 @@
+ #include "amd_pcie.h"
+ #include "amdgpu_userq.h"
+ 
++#include "amdgpu_bc250_winmap.h"
+ void amdgpu_unregister_gpu_instance(struct amdgpu_device *adev)
+ {
+ 	struct amdgpu_gpu_instance *gpu_instance;
+@@ -1557,6 +1558,9 @@ void amdgpu_driver_postclose_kms(struct drm_device *dev,
+ 	if (!fpriv)
+ 		return;
+ 
++	/* before the VM goes: windows may still hold pinned objects */
++	amdgpu_bc250_winmap_fini(fpriv);
++
+ 	pm_runtime_get_sync(dev->dev);
+ 
+ 	if (amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_UVD) != NULL)
+diff --git a/include/uapi/drm/amdgpu_drm.h b/include/uapi/drm/amdgpu_drm.h
+index 0f7ced7..ad59986 100644
+--- a/include/uapi/drm/amdgpu_drm.h
++++ b/include/uapi/drm/amdgpu_drm.h
+@@ -59,6 +59,8 @@ extern "C" {
+ #define DRM_AMDGPU_USERQ_WAIT		0x18
+ #define DRM_AMDGPU_GEM_LIST_HANDLES	0x19
+ 
++/* BC-250, not upstream: numbered away from upstream's range on purpose. */
++#define DRM_AMDGPU_BC250_WINMAP		0x5B
+ #define DRM_IOCTL_AMDGPU_GEM_CREATE	DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_GEM_CREATE, union drm_amdgpu_gem_create)
+ #define DRM_IOCTL_AMDGPU_GEM_MMAP	DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_GEM_MMAP, union drm_amdgpu_gem_mmap)
+ #define DRM_IOCTL_AMDGPU_CTX		DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_CTX, union drm_amdgpu_ctx)
+@@ -79,6 +81,7 @@ extern "C" {
+ #define DRM_IOCTL_AMDGPU_USERQ_SIGNAL	DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_USERQ_SIGNAL, struct drm_amdgpu_userq_signal)
+ #define DRM_IOCTL_AMDGPU_USERQ_WAIT	DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_USERQ_WAIT, struct drm_amdgpu_userq_wait)
+ #define DRM_IOCTL_AMDGPU_GEM_LIST_HANDLES DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_GEM_LIST_HANDLES, struct drm_amdgpu_gem_list_handles)
++#define DRM_IOCTL_AMDGPU_BC250_WINMAP	DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_BC250_WINMAP, struct drm_amdgpu_bc250_winmap)
+ 
+ /**
+  * DOC: memory domains
+@@ -984,6 +987,165 @@ struct drm_amdgpu_gem_va {
+ 	__u64 input_fence_syncobj_handles;
+ };
+ 
++/*
++ * BC-250, not upstream: DRM_IOCTL_AMDGPU_BC250_WINMAP, batched CPU and GPU
++ * mappings of buffer pieces into one fixed address range (a "window").
++ *
++ * A window is one range of addresses that is the same for the CPU and for the
++ * GPU (in the file's VM). Its CPU side is a single mapping of the render node:
++ *
++ *   op CREATE (va, size)            -> window id, mmap_offset
++ *   mmap(va, size, PROT_READ | PROT_WRITE [| PROT_EXEC],
++ *        MAP_SHARED | MAP_FIXED, drm_fd, mmap_offset)
++ *   op BATCH (window, ops[])        any number of times
++ *   munmap(va, size); op DESTROY
++ *
++ * The mapping cannot be split, moved, mprotect()ed or inherited by fork(). An
++ * access where no piece is mapped for the CPU raises SIGSEGV, as does a write
++ * to a piece mapped without AMDGPU_BC250_WINMAP_CPU_WRITE.
++ *
++ * Each op of a batch maps or unmaps one page-aligned range inside the window:
++ * MAP puts bytes [offset, offset + size) of a GEM object there, for the CPU
++ * with cpu_prot and for the GPU with gpu_flags (exactly as
++ * AMDGPU_VA_OP_REPLACE with those flags), replacing whatever was mapped in
++ * the range; UNMAP removes both, on the GPU side to a PRT range when
++ * gpu_flags is AMDGPU_VM_PAGE_PRT (as AMDGPU_VA_OP_REPLACE of a PRT range),
++ * else to nothing (AMDGPU_VA_OP_CLEAR). AMDGPU_BC250_WINMAP_SKIP_CPU or
++ * _SKIP_GPU leave one side alone; a MAP with cpu_prot 0 unmaps the CPU side.
++ *
++ * A batch changes the CPU page tables with one CPU TLB flush and the GPU page
++ * tables with one GPU TLB flush (two if an update frees page tables), and
++ * returns the fence of the GPU update like DRM_IOCTL_AMDGPU_GEM_VA does
++ * (vm_timeline_syncobj_out / vm_timeline_point). The batch flag
++ * AMDGPU_VM_EXPLICIT_SYNC has GEM_VA's meaning.
++ *
++ * The GEM object of a MAP must have been created by this file with
++ * AMDGPU_GEM_CREATE_VM_ALWAYS_VALID; one mapped for the CPU must also have
++ * AMDGPU_GEM_DOMAIN_GTT as its only domain. It is pinned (it can't be evicted, moved or
++ * swapped) while any CPU piece of the window maps it: the window holds a
++ * reference and a pin per object, released once its last CPU piece is
++ * unmapped and that unmap's TLB flush is done, at munmap() of the window and
++ * at process exit. Closing the object's handle meanwhile is allowed: its GPU
++ * mappings go as usual, its CPU pieces stay valid until unmapped.
++ *
++ * Errors: arguments are checked before anything changes (ops_done 0,
++ * fail_index the op at fault, ~0 if not one op). This includes the limits: a
++ * batch is refused with ENOSPC if the window could exceed its pin or range
++ * limit, counting 2 new ranges per CPU op. A failure while applying (ENOMEM;
++ * EINTR) leaves ops [0, ops_done) applied on both sides, op fail_index
++ * possibly applied in part, and later ops possibly applied on the GPU side
++ * only: unmap ops [ops_done, num_ops) to be certain of their state.
++ *
++ * QUERY works on any kernel that has the ioctl; on one without it the ioctl
++ * fails with EINVAL. The window map is opt-in: with amdgpu.bc250_winmap=0 (the
++ * default) QUERY succeeds with enabled 0 and CREATE fails with EOPNOTSUPP.
++ */
++#define AMDGPU_BC250_WINMAP_VERSION		1
++
++#define AMDGPU_BC250_WINMAP_QUERY		0
++#define AMDGPU_BC250_WINMAP_CREATE		1
++#define AMDGPU_BC250_WINMAP_DESTROY		2
++#define AMDGPU_BC250_WINMAP_BATCH		3
++
++/* drm_amdgpu_bc250_winmap_op.op */
++#define AMDGPU_BC250_WINMAP_OP_MAP		1
++#define AMDGPU_BC250_WINMAP_OP_UNMAP		2
++
++/* drm_amdgpu_bc250_winmap_op.flags */
++#define AMDGPU_BC250_WINMAP_CPU_READ		(1 << 0)
++#define AMDGPU_BC250_WINMAP_CPU_WRITE		(1 << 1)
++#define AMDGPU_BC250_WINMAP_CPU_EXEC		(1 << 2)
++#define AMDGPU_BC250_WINMAP_CPU_PROT_MASK	0x7
++#define AMDGPU_BC250_WINMAP_SKIP_CPU		(1 << 8)
++#define AMDGPU_BC250_WINMAP_SKIP_GPU		(1 << 9)
++
++struct drm_amdgpu_bc250_winmap_op {
++	/** CPU and GPU address, page aligned, inside the window */
++	__u64 va;
++	/** bytes, page aligned, > 0, inside the window */
++	__u64 size;
++	/** MAP: byte offset in the GEM object, page aligned */
++	__u64 offset;
++	/** MAP: GEM handle of this file */
++	__u32 handle;
++	/** AMDGPU_BC250_WINMAP_OP_* */
++	__u32 op;
++	/** CPU protection (MAP; READ is required with WRITE or EXEC), SKIP_* */
++	__u32 flags;
++	/** MAP: AMDGPU_VM_PAGE_READABLE | _WRITEABLE | _EXECUTABLE |
++	 *  AMDGPU_VM_MTYPE_* | AMDGPU_VM_PAGE_NOALLOC; UNMAP: 0 or AMDGPU_VM_PAGE_PRT */
++	__u32 gpu_flags;
++};
++
++struct drm_amdgpu_bc250_winmap_query {
++	/** out: AMDGPU_BC250_WINMAP_VERSION */
++	__u32 version;
++	/** out: CREATE is accepted (amdgpu.bc250_winmap) */
++	__u32 enabled;
++	/** out: limits */
++	__u32 max_windows;
++	__u32 max_ops;
++	__u64 max_size;
++	/** out: bytes one window may keep pinned (amdgpu.bc250_winmap_pin_mib) */
++	__u64 max_pinned;
++	__u64 reserved[4];
++};
++
++struct drm_amdgpu_bc250_winmap_create {
++	/** in: first address, page aligned; the same for the CPU and the GPU */
++	__u64 va;
++	/** in: bytes, page aligned, at most max_size */
++	__u64 size;
++	/** in: 0 */
++	__u32 flags;
++	/** out: window id, never 0 */
++	__u32 window;
++	/** out: mmap() offset of the window on this file */
++	__u64 mmap_offset;
++	__u64 reserved[2];
++};
++
++struct drm_amdgpu_bc250_winmap_destroy {
++	/** in: window id; its mapping, if still there, stays until munmap() */
++	__u32 window;
++	__u32 pad;
++	__u64 reserved[2];
++};
++
++struct drm_amdgpu_bc250_winmap_batch {
++	/** in: user pointer to num_ops struct drm_amdgpu_bc250_winmap_op */
++	__u64 ops;
++	/** in: 1 .. max_ops */
++	__u32 num_ops;
++	/** in: window id */
++	__u32 window;
++	/** in: 0 or AMDGPU_VM_EXPLICIT_SYNC */
++	__u32 flags;
++	/** in: as drm_amdgpu_gem_va */
++	__u32 vm_timeline_syncobj_out;
++	__u64 vm_timeline_point;
++	/** out: ops applied on both sides */
++	__u32 ops_done;
++	/** out: the op that failed, ~0 if none */
++	__u32 fail_index;
++	/** out: CPU pages mapped and unmapped by this batch */
++	__u64 cpu_pages_mapped;
++	__u64 cpu_pages_unmapped;
++	__u64 reserved[2];
++};
++
++struct drm_amdgpu_bc250_winmap {
++	/** AMDGPU_BC250_WINMAP_QUERY .. _BATCH */
++	__u32 op;
++	__u32 pad;
++	union {
++		struct drm_amdgpu_bc250_winmap_query query;
++		struct drm_amdgpu_bc250_winmap_create create;
++		struct drm_amdgpu_bc250_winmap_destroy destroy;
++		struct drm_amdgpu_bc250_winmap_batch batch;
++	} u;
++};
++
+ #define AMDGPU_HW_IP_GFX          0
+ #define AMDGPU_HW_IP_COMPUTE      1
+ #define AMDGPU_HW_IP_DMA          2

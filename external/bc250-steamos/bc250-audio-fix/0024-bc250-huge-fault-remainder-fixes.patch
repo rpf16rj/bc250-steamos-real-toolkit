@@ -1,0 +1,222 @@
+From: rpf16rj
+Subject: [PATCH] drm/amdgpu: BC-250 huge-fault and huge-remainder fixes (linux-cachyos-bc250 0037/0040)
+
+Upstream fixes 4b853019 and 26f53e21 (PRs by kalpakprod) for the toolkit's
+0015 and 0017:
+ - bc250_huge_zap held a bare drm_device pointer: it is now referenced
+   (drm_dev_get) and dropped at device teardown, and the zap runs inside
+   drm_dev_enter, so a write after unplug/unbind is no use-after-free.
+ - the 2 MiB fault's bounds check could wrap around for an offset near the
+   end of the BO; it now compares remaining pages.
+ - clearing a range that splits one 2 MiB window at both ends: both ends
+   are checked for a missing page-table block before either is rewritten
+   (rewriting the first allocated the block and hid the second).
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+index 38eb4e9..374a418 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+@@ -48,6 +48,7 @@
+ #include <linux/vga_switcheroo.h>
+ #include <linux/efi.h>
+ #include "amdgpu.h"
++#include "amdgpu_gem.h"
+ #include "amdgpu_trace.h"
+ #include "amdgpu_i2c.h"
+ #include "atom.h"
+@@ -4302,6 +4303,7 @@ void amdgpu_device_fini_hw(struct amdgpu_device *adev)
+ 		drain_workqueue(adev->mman.bdev.wq);
+ 	adev->shutdown = true;
+ 
++	amdgpu_bc250_huge_ddev_clear(adev_to_drm(adev));
+ 	unregister_pm_notifier(&adev->pm_nb);
+ 
+ 	/* make sure IB test finished before entering exclusive mode
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+index e8b66fc..1fcf4f6 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+@@ -216,8 +216,37 @@ MODULE_PARM_DESC(bc250_huge_fault_why,
+ 		 "2 MiB declined because: outside VMA, BO reserved, BO state, offset not congruent, pages not contiguous");
+ #define BC250_HUGE_WHY(i) WRITE_ONCE(amdgpu_bc250_huge_fault_why[i], amdgpu_bc250_huge_fault_why[i] + 1)
+ 
+-/* The device whose GEM mappings bc250_huge_zap drops (the BC-250 has one). */
++/* The device whose GEM mappings bc250_huge_zap drops (the BC-250 has one), with a reference held. */
+ static struct drm_device *amdgpu_bc250_huge_ddev;
++static DEFINE_SPINLOCK(amdgpu_bc250_huge_ddev_lock);
++
++/* At device teardown: drop the reference, so bc250_huge_zap never reaches a freed device. */
++void amdgpu_bc250_huge_ddev_clear(struct drm_device *ddev)
++{
++	struct drm_device *old = NULL;
++	unsigned long flags;
++
++	spin_lock_irqsave(&amdgpu_bc250_huge_ddev_lock, flags);
++	if (amdgpu_bc250_huge_ddev == ddev) {
++		old = amdgpu_bc250_huge_ddev;
++		amdgpu_bc250_huge_ddev = NULL;
++	}
++	spin_unlock_irqrestore(&amdgpu_bc250_huge_ddev_lock, flags);
++	if (old)
++		drm_dev_put(old);
++}
++
++static void amdgpu_bc250_huge_ddev_set(struct drm_device *ddev)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&amdgpu_bc250_huge_ddev_lock, flags);
++	if (!amdgpu_bc250_huge_ddev) {
++		drm_dev_get(ddev);
++		amdgpu_bc250_huge_ddev = ddev;
++	}
++	spin_unlock_irqrestore(&amdgpu_bc250_huge_ddev_lock, flags);
++}
+ 
+ /*
+  * Writing 1 drops every CPU mapping of every GEM BO of the device, as TTM does when it moves a BO:
+@@ -226,14 +255,26 @@ static struct drm_device *amdgpu_bc250_huge_ddev;
+  */
+ static int amdgpu_bc250_huge_zap_set(const char *val, struct kernel_param const *kp)
+ {
+-	struct drm_device *ddev = READ_ONCE(amdgpu_bc250_huge_ddev);
++	struct drm_device *ddev;
++	unsigned long flags;
+ 	bool on;
+-	int r = kstrtobool(val, &on);
++	int idx, r = kstrtobool(val, &on);
+ 
+-	if (r)
++	if (r || !on)
+ 		return r;
+-	if (on && ddev && ddev->anon_inode)
+-		unmap_mapping_range(ddev->anon_inode->i_mapping, 0, 0, 1);
++	spin_lock_irqsave(&amdgpu_bc250_huge_ddev_lock, flags);
++	ddev = amdgpu_bc250_huge_ddev;
++	if (ddev)
++		drm_dev_get(ddev);
++	spin_unlock_irqrestore(&amdgpu_bc250_huge_ddev_lock, flags);
++	if (!ddev)
++		return 0;
++	if (drm_dev_enter(ddev, &idx)) {
++		if (ddev->anon_inode)
++			unmap_mapping_range(ddev->anon_inode->i_mapping, 0, 0, 1);
++		drm_dev_exit(idx);
++	}
++	drm_dev_put(ddev);
+ 	return 0;
+ }
+ static const struct kernel_param_ops amdgpu_bc250_huge_zap_ops = {
+@@ -274,8 +315,10 @@ static vm_fault_t amdgpu_gem_huge_fault_reserved(struct vm_fault *vmf,
+ 		BC250_HUGE_WHY(3);
+ 		return VM_FAULT_FALLBACK;
+ 	}
+-	if (page_offset + HPAGE_PMD_NR > ttm->num_pages ||
+-	    page_offset + HPAGE_PMD_NR > PFN_UP(bo->base.size)) {
++	if (page_offset >= ttm->num_pages ||
++	    ttm->num_pages - page_offset < HPAGE_PMD_NR ||
++	    page_offset >= PFN_UP(bo->base.size) ||
++	    PFN_UP(bo->base.size) - page_offset < HPAGE_PMD_NR) {
+ 		BC250_HUGE_WHY(0);
+ 		return VM_FAULT_FALLBACK;
+ 	}
+@@ -321,8 +364,10 @@ static vm_fault_t amdgpu_gem_huge_fault(struct vm_fault *vmf, unsigned int order
+ 
+ 	if (order != PMD_ORDER)
+ 		return VM_FAULT_FALLBACK;
+-	if (!READ_ONCE(amdgpu_bc250_huge_ddev))
+-		WRITE_ONCE(amdgpu_bc250_huge_ddev, ddev);
++	if (!READ_ONCE(amdgpu_bc250_huge_ddev) && drm_dev_enter(ddev, &idx)) {
++		amdgpu_bc250_huge_ddev_set(ddev);
++		drm_dev_exit(idx);
++	}
+ 	if (!READ_ONCE(amdgpu_bc250_huge_fault))
+ 		return VM_FAULT_FALLBACK;
+ 	/* A BO reserved by a CS / GEM_VA: wait as the 4 KiB path would, or fall back to it. */
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.h
+index 940d622..d982dc2 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.h
+@@ -94,4 +94,10 @@ int amdgpu_gem_metadata_ioctl(struct drm_device *dev, void *data,
+ 	AMDGPU_GEM_CREATE_UNCACHED | \
+ 	AMDGPU_GEM_CREATE_EXT_COHERENT)
+ 
++#ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
++void amdgpu_bc250_huge_ddev_clear(struct drm_device *ddev);
++#else
++static inline void amdgpu_bc250_huge_ddev_clear(struct drm_device *ddev) {}
++#endif
++
+ #endif
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index feddf18..abe4c0f 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -2597,8 +2597,6 @@ static void amdgpu_vm_bc250_kept(struct amdgpu_vm_update_ctx *ctx,
+ {
+ 	int r;
+ 
+-	if (!amdgpu_vm_pt_block_missing(ctx->adev, ctx->vm, start))
+-		return;
+ 	WRITE_ONCE(amdgpu_bc250_kept_huge, amdgpu_bc250_kept_huge + 1);
+ 	if (!amdgpu_bc250_prt_remainder_huge)
+ 		return;
+@@ -2627,7 +2625,8 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_vm_update_ctx *ctx,
+ 	struct amdgpu_bo_va_mapping *before, *after, *tmp, *next;
+ 	struct amdgpu_bo_va *bo_va;
+ 	LIST_HEAD(removed);
+-	uint64_t eaddr, win;
++	uint64_t eaddr, before_win = 0, after_win = 0;
++	bool before_huge = false, after_huge = false;
+ 	int r;
+ 
+ 	r = amdgpu_vm_verify_parameters(ctx->adev, NULL, saddr, 0, size);
+@@ -2703,6 +2702,24 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_vm_update_ctx *ctx,
+ 		trace_amdgpu_vm_bo_unmap(NULL, tmp);
+ 	}
+ 
++	/*
++	 * Check both split ends before rewriting either one: rewriting before
++	 * allocates the page table block for the 2 MiB window, which would hide
++	 * after from amdgpu_vm_pt_block_missing() when both lie in the same PDE.
++	 */
++	if (!list_empty(&before->list)) {
++		before_win = ALIGN_DOWN(saddr, AMDGPU_VM_PTE_COUNT(ctx->adev));
++		if (before_win != saddr && before->start <= before_win)
++			before_huge = amdgpu_vm_pt_block_missing(ctx->adev, ctx->vm,
++								 before_win);
++	}
++	if (!list_empty(&after->list)) {
++		after_win = ALIGN(eaddr + 1, AMDGPU_VM_PTE_COUNT(ctx->adev));
++		if (after_win != eaddr + 1 && after->last >= after_win - 1)
++			after_huge = amdgpu_vm_pt_block_missing(ctx->adev, ctx->vm,
++								eaddr + 1);
++	}
++
+ 	/* Insert partial mapping before the range */
+ 	if (!list_empty(&before->list)) {
+ 		struct amdgpu_bo *bo = before->bo_va->base.bo;
+@@ -2712,9 +2729,8 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_vm_update_ctx *ctx,
+ 			amdgpu_vm_prt_get(ctx->adev);
+ 
+ 		/* The part of the split 2 MiB window before the range. */
+-		win = ALIGN_DOWN(saddr, AMDGPU_VM_PTE_COUNT(ctx->adev));
+-		if (win != saddr && before->start <= win)
+-			amdgpu_vm_bc250_kept(ctx, before, win, saddr - 1);
++		if (before_huge)
++			amdgpu_vm_bc250_kept(ctx, before, before_win, saddr - 1);
+ 
+ 		if (amdgpu_vm_is_bo_always_valid(ctx->vm, bo) &&
+ 		    !before->bo_va->base.moved)
+@@ -2732,9 +2748,8 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_vm_update_ctx *ctx,
+ 			amdgpu_vm_prt_get(ctx->adev);
+ 
+ 		/* The part of the split 2 MiB window after the range. */
+-		win = ALIGN(eaddr + 1, AMDGPU_VM_PTE_COUNT(ctx->adev));
+-		if (win != eaddr + 1 && after->last >= win - 1)
+-			amdgpu_vm_bc250_kept(ctx, after, eaddr + 1, win - 1);
++		if (after_huge)
++			amdgpu_vm_bc250_kept(ctx, after, eaddr + 1, after_win - 1);
+ 
+ 		if (amdgpu_vm_is_bo_always_valid(ctx->vm, bo) &&
+ 		    !after->bo_va->base.moved)

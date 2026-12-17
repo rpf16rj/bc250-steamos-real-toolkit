@@ -6042,7 +6042,7 @@ sleep_ensure_nvme_param() {
 #   bc250-sleep-* (its own), kyty-lodhw (a running game uses its socket).
 # bc250-core-unlock re-writes the 8-core mask (6c/12t after S3); nproc --all stays 16, so its
 # auto-reboot does not fire, and the next reboot comes up with 8 cores without the extra one.
-SLEEP_RESTART_UNITS="bc250-core-unlock.service bc250-smu-oc.service cyan-skillfish-governor-smu.service bc250-cu-live-manager.service bc250-cpufreq.service bc250-ksoftirqd-rt.service bc250-cec.service coolercontrold.service toolkit-steamos-fan.service bc250-acpi-heal.service bc250-kyty-tune.service"
+SLEEP_RESTART_UNITS="bc250-core-unlock.service bc250-smu-oc.service cyan-skillfish-governor-smu.service bc250-cu-live-manager.service bc250-cpufreq.service bc250-ksoftirqd-rt.service bc250-cec.service coolercontrold.service toolkit-steamos-fan.service bc250-acpi-heal.service bc250-game-tune.service"
 sleep_ensure_restart_units() {
     local cfg="$SLEEP_DIR/config" cur u add=""
     [[ -f "$cfg" ]] || return 0
@@ -7318,6 +7318,7 @@ run_status() {
     [[ -n "$gfx1013_src" ]] && gfx1013_label="$gfx1013_label (Mesa: ${gfx1013_src})"
     echo -e "  ${CYAN}GFX1013 Compute Fix${RESET} ${gfx1013_icon} ${gfx1013_color}${gfx1013_label}${RESET}"
     hdr10plus_installed && echo -e "  ${CYAN}HDR10+ Game Mode${RESET} $(hdr10plus_status_label)"
+    game_tune_installed && echo -e "  ${CYAN}Game Tune${RESET} $(game_tune_state)"
 
     local wifi_icon wifi_color wifi_label
     if aic8800_installed; then
@@ -7485,6 +7486,8 @@ run_revert_all() {
     run_revert_gfx1013_fix
     echo ""
     revert_hdr10plus_gamescope
+    echo ""
+    revert_game_tune
     echo ""
     run_revert_aic8800_wifi
     echo ""
@@ -7787,10 +7790,11 @@ KYTY_AMDGPU_PARAMS="amdgpu.sched_policy=2 amdgpu.vm_update_mode=0 amdgpu.cwsr_en
 KYTY_CMDLINE_STATE="/var/lib/bc250/kyty-cmdline.prev"
 KYTY_SOFTIRQ_UNIT="/etc/systemd/system/bc250-ksoftirqd-rt.service"
 KYTY_COMPACT_CONF="/etc/sysctl.d/90-bc250-kyty-compact.conf"
-KYTY_TUNE_SRC="$SCRIPT_DIR/external/bc250-steamos/bc250-kyty-tune/bc250-kyty-tune"
-KYTY_TUNE_BIN="/etc/bc250/bc250-kyty-tune"
-KYTY_TUNE_UNIT="/etc/systemd/system/bc250-kyty-tune.service"
-KYTY_TUNE_CONF="/etc/bc250-kyty-tune.conf"
+# bc250-kyty-tune (toolkit v1.15.0, Kyty only): superseded by bc250-game-tune (Extras → T),
+# whose install replaces it; Revert KytyPS5 still cleans it up.
+KYTY_TUNE_OLD_UNIT="/etc/systemd/system/bc250-kyty-tune.service"
+KYTY_TUNE_OLD_BIN="/etc/bc250/bc250-kyty-tune"
+KYTY_TUNE_OLD_CONF="/etc/bc250-kyty-tune.conf"
 LICHII_REPO="lethevimlet/lichii-bc250"
 LICHII_DIR="${REAL_HOME}/Applications/lichii-bc250"
 LICHII_INSTALL_URL="https://raw.githubusercontent.com/${LICHII_REPO}/main/tools/bc250/bc250-install.sh"
@@ -7972,9 +7976,9 @@ n=sys.argv[1]; print(r["tag_name"], a.get(n,"-"), a.get(n+".sha256","-"))' "$KYT
             print_error "Could not set vm.compact_unevictable_allowed — check ${KYTY_COMPACT_CONF}"
     fi
     if [[ "$KYTY_SRC_REPO" == "$KYTY_FORK_REPO" ]]; then
-        print_info "Fork build: installing bc250-kyty-tune (memory/CPU/IRQ settings only while kyty_emulator runs)..."
-        kyty_tune_apply && print_success "bc250-kyty-tune.service: $(kyty_tune_state) (settings: ${KYTY_TUNE_CONF})." || \
-            print_error "bc250-kyty-tune failed — check: journalctl -u bc250-kyty-tune"
+        print_info "Fork build: installing/updating bc250-game-tune (settings only while a game runs, Kyty's extras with it)..."
+        game_tune_apply && print_success "bc250-game-tune.service: $(game_tune_state) (settings: ${GAME_TUNE_CONF})." || \
+            print_error "bc250-game-tune failed — check: journalctl -u bc250-game-tune"
     fi
 
     print_success "KytyPS5-Native ${tag} installed. REBOOT (kernel params + render group)."
@@ -8058,33 +8062,13 @@ kyty_compact_revert() {
 
 kyty_compact_state() { cat /proc/sys/vm/compact_unevictable_allowed 2>/dev/null || echo "?"; }
 
-# bc250-kyty-tune (spec kyty-perf-tune), installed with the fork's AppImage: while
-# kyty_emulator runs it sets swappiness 10, THP for Kyty's memfd guest memory, faster
-# khugepaged, governor performance, the amdgpu IRQ on CPUs 13-15 and proactive
-# compaction, and restores every value when the game exits. Levers: $KYTY_TUNE_CONF
-# (kept on reinstall, so local edits survive updates).
-kyty_tune_installed() {
-    [[ -f "$KYTY_TUNE_UNIT" ]] && systemctl is-enabled --quiet "${KYTY_TUNE_UNIT##*/}" 2>/dev/null
-}
-
-kyty_tune_apply() {
-    [[ -f "$KYTY_TUNE_SRC" ]] || { print_error "Missing ${KYTY_TUNE_SRC}"; return 1; }
-    bash "$KYTY_TUNE_SRC" install >/dev/null || return 1
-    # install only starts a stopped service: restart so an update runs the new script
-    systemctl restart "${KYTY_TUNE_UNIT##*/}"
-}
-
-kyty_tune_revert() {
-    [[ -f "$KYTY_TUNE_UNIT" || -f "$KYTY_TUNE_BIN" || -f "$KYTY_TUNE_CONF" ]] || return 0
-    systemctl disable --now "${KYTY_TUNE_UNIT##*/}" 2>/dev/null || true   # ExecStopPost restores the values
-    rm -f "$KYTY_TUNE_UNIT" "$KYTY_TUNE_BIN" "$KYTY_TUNE_CONF"
+# The Kyty-only bc250-kyty-tune of v1.15.0 (now bc250-game-tune, Extras → T).
+kyty_tune_legacy_revert() {
+    [[ -f "$KYTY_TUNE_OLD_UNIT" || -f "$KYTY_TUNE_OLD_BIN" || -f "$KYTY_TUNE_OLD_CONF" ]] || return 0
+    systemctl disable --now "${KYTY_TUNE_OLD_UNIT##*/}" 2>/dev/null || true   # ExecStopPost restores the values
+    rm -f "$KYTY_TUNE_OLD_UNIT" "$KYTY_TUNE_OLD_BIN" "$KYTY_TUNE_OLD_CONF"
     rmdir /etc/bc250 2>/dev/null || true
     systemctl daemon-reload
-}
-
-kyty_tune_state() {
-    kyty_tune_installed || { echo "not installed"; return 0; }
-    systemctl is-active --quiet "${KYTY_TUNE_UNIT##*/}" && echo "on (applied while a game runs)" || echo "installed, not running"
 }
 
 kyty_softirq_state() {
@@ -8183,14 +8167,14 @@ run_kyty_status() {
     echo "  Cmdline: $(grep -oE 'ttm\.pages_limit=[0-9]+|amdgpu\.(sched_policy|vm_update_mode|cwsr_enable)=-?[0-9]+' /proc/cmdline | tr '\n' ' ')"
     echo "  ksoftirqd: $(kyty_softirq_state)$(kyty_softirq_installed && echo " (bc250-ksoftirqd-rt.service)")"
     echo "  Compaction of locked pages: $(kyty_compact_state)$(kyty_compact_installed && echo " (${KYTY_COMPACT_CONF##*/})")"
-    echo "  Kyty tune: $(kyty_tune_state)"
+    echo "  Game tune (Extras → T): $(game_tune_state)"
     echo ""
     runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$REAL_USER")/bus" "$img" --doctor || true
 }
 
 revert_kyty() {
     print_step "KYTY" "Revert KytyPS5-Native"
-    confirm "Removes the GPU helper, the zswap tweak, the ksoftirqd service, the compaction sysctl, bc250-kyty-tune, the kernel parameters and the AppImage (saves are kept). Proceed?" || return 0
+    confirm "Removes the GPU helper, the zswap tweak, the ksoftirqd service, the compaction sysctl, the kernel parameters and the AppImage (saves are kept). Proceed?" || return 0
     local img; img=$(kyty_appimage)
     if [[ -n "$img" ]]; then
         kyty_root "$img" --remove-helper || print_error "Upstream --remove-helper reported errors."
@@ -8203,7 +8187,7 @@ revert_kyty() {
     kyty_cmdline_revert || print_error "Could not restore GRUB — check ${GRUB_DEFAULT}.bak-kyty"
     kyty_softirq_revert
     kyty_compact_revert
-    kyty_tune_revert
+    kyty_tune_legacy_revert
     kyty_legacy_cleanup
     rm -f "$REAL_HOME/.local/share/applications/kytyps5-native-appimage.desktop" \
           "$REAL_HOME/.local/share/icons/hicolor/scalable/apps/kytyps5-native-appimage.svg"
@@ -8701,6 +8685,87 @@ run_led_wled_menu() {
     done
 }
 
+# ==============================================================================
+# GAME TUNE (bc250-game-tune — spec system-game-tune)
+# ==============================================================================
+# While any game runs (anything Steam starts — Steam games and non-Steam shortcuts — plus
+# the conf's GAMES list): governor performance, swappiness 10, faster khugepaged, proactive
+# compaction; with KytyPS5-Native also 2 MiB shmem pages, the amdgpu IRQ on CPUs 13-15 and
+# the optional huge-fault path. Every value is restored when the last game exits.
+# Files in /etc (survive SteamOS updates): script, unit, conf.
+GAME_TUNE_SRC="$SCRIPT_DIR/external/bc250-steamos/bc250-game-tune/bc250-game-tune"
+GAME_TUNE_BIN="/etc/bc250/bc250-game-tune"
+GAME_TUNE_UNIT="/etc/systemd/system/bc250-game-tune.service"
+GAME_TUNE_CONF="/etc/bc250-game-tune.conf"
+
+game_tune_installed() {
+    [[ -f "$GAME_TUNE_UNIT" ]] && systemctl is-enabled --quiet "${GAME_TUNE_UNIT##*/}" 2>/dev/null
+}
+
+game_tune_state() {
+    game_tune_installed || { echo "not installed"; return 0; }
+    systemctl is-active --quiet "${GAME_TUNE_UNIT##*/}" && echo "on (applied while a game runs)" || echo "installed, not running"
+}
+
+# The script's own install: replaces bc250-kyty-tune (carrying its conf over), keeps an
+# existing conf, (re)starts the service.
+game_tune_apply() {
+    [[ -f "$GAME_TUNE_SRC" ]] || { print_error "Missing ${GAME_TUNE_SRC}"; return 1; }
+    bash "$GAME_TUNE_SRC" install || return 1
+    # BC-250 Sleep restarts it after a wake: swap the old unit name in its list
+    [[ -f "$SLEEP_DIR/config" ]] && sed -i 's/bc250-kyty-tune\.service/bc250-game-tune.service/' "$SLEEP_DIR/config"
+    return 0
+}
+
+install_game_tune() {
+    print_step "TUNE" "Game tune (bc250-game-tune)"
+    echo -e "  ${DIM}  Only while a game runs: CPU governor performance, swappiness 10, faster huge-page${RESET}"
+    echo -e "  ${DIM}  collapse, proactive memory compaction. KytyPS5-Native also gets 2 MiB pages for its${RESET}"
+    echo -e "  ${DIM}  guest memory, the GPU interrupt and kernel workqueues on CPUs 13-15, no deep C-states,${RESET}"
+    echo -e "  ${DIM}  its own threads limited to 4 of 16 L3 ways (resctrl; the game keeps the whole L3),${RESET}"
+    echo -e "  ${DIM}  and no proactive page migration (moved pages stall it: exit 70). All values return when${RESET}"
+    echo -e "  ${DIM}  it exits. The memlock limit Kyty needs (8M:12G) applies after the next reboot.${RESET}"
+    echo -e "  ${DIM}  Settings: ${GAME_TUNE_CONF} (kept on updates).${RESET}"
+    echo ""
+    game_tune_apply || { fail_with_log "bc250-game-tune install failed." "Game tune"; return 1; }
+    print_success "bc250-game-tune.service: $(game_tune_state)."
+}
+
+revert_game_tune() {
+    kyty_tune_legacy_revert
+    [[ -f "$GAME_TUNE_UNIT" || -f "$GAME_TUNE_BIN" || -f "$GAME_TUNE_CONF" ]] || { print_info "Game tune not installed."; return 0; }
+    systemctl disable --now "${GAME_TUNE_UNIT##*/}" 2>/dev/null || true   # ExecStopPost restores the values
+    rm -f "$GAME_TUNE_UNIT" "$GAME_TUNE_BIN" "$GAME_TUNE_CONF" \
+        /etc/systemd/system.conf.d/bc250-memlock.conf /etc/systemd/user.conf.d/bc250-memlock.conf \
+        /etc/systemd/system/user@.service.d/bc250-memlock.conf
+    rmdir /etc/bc250 2>/dev/null || true
+    systemctl daemon-reload
+    print_success "Game tune removed (live values restored)."
+}
+
+run_game_tune_menu() {
+    while true; do
+        print_banner
+        print_section "Game tune"
+        echo -e "  Status: $(game_tune_state)"
+        echo -e "  ${DIM}Kernel/CPU settings only while a game runs (Steam games, shortcuts, Kyty), restored on exit.${RESET}"
+        echo ""
+        print_item "1" "Install / Update" "Install or update bc250-game-tune (replaces the Kyty-only tune, keeps its settings)"
+        print_item "2" "Status"           "What is applied now (bc250-game-tune status)"
+        print_item "3" "Revert"           "Remove the service and its settings"
+        print_item "0" "Back" ""
+        echo ""
+        read -rp "$(echo -e "  ${BOLD}${WHITE}Enter selection:${RESET} ")" t_choice
+        case "$t_choice" in
+            1) install_game_tune; press_enter ;;
+            2) if [[ -x "$GAME_TUNE_BIN" ]]; then "$GAME_TUNE_BIN" status; else bash "$GAME_TUNE_SRC" status; fi; press_enter ;;
+            3) revert_game_tune;  press_enter ;;
+            0) return 0 ;;
+            *) print_error "Invalid selection: '$t_choice'"; sleep 1 ;;
+        esac
+    done
+}
+
 run_extras_menu() {
     while true; do
         print_banner
@@ -8713,6 +8778,7 @@ run_extras_menu() {
         print_item "H" "HDMI-CEC"                      "TV/receiver control + link-retrain daemon (fixes no-signal after AVR/TV switch)"
         print_item "L" "LED Bar → WLED"               "Steam's LED bar on a WLED strip (rest glow, PS5 game colors) — status: $(led_wled_status_label)"
         print_item "P" "HDR10+ for Game Mode"         "Experimental: per-frame HDR10+ via patched gamescope — status: $(hdr10plus_status_label)"
+        print_item "T" "Game Tune"                    "CPU/memory settings only while a game runs — status: $(game_tune_state)"
         print_item "K" "CoolerControl"                "Install/revert CoolerControl fan-curve daemon + GUI"
         print_item "D" "DS5 Bridge PS Button Fix"    "Install/revert patched hid-playstation.ko — DualSense PS button chord combos"
         print_item "X" "Xbox Wireless Adapter"        "Install/revert xone driver for Xbox One/Series controllers"
@@ -8734,6 +8800,7 @@ run_extras_menu() {
             H) run_cec_menu ;;
             L) run_led_wled_menu ;;
             P) run_hdr10plus_menu ;;
+            T) run_game_tune_menu ;;
             K) run_coolercontrol_menu ;;
             D) run_ds5_bridge_menu ;;
             X) run_xbox_adapter_menu ;;

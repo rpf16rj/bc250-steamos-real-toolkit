@@ -7,6 +7,80 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
+## v1.16.0 — 2026-12-17
+
+**GTA VI mais rápido e mais estável no KytyPS5-Native, e overclock mais seguro.**
+
+### O que muda para você
+
+- **GTA VI roda melhor.** Nos testes no BC-250, os presets de desempenho chegaram a ~40 fps de
+  média com o novo "window map", e a versão atual do Kyty fica perto de 32 fps com bem menos
+  travadinhas (stutter). Para ganhar isso, reinstale o **Combined Fix** (ou GFX1013 Fix) pelo
+  toolkit, instale o **Game Tune** (Extras → T) e reinicie.
+- **Menos fechamentos do Kyty com "exit 70".** O Game Tune agora libera a memória que o Kyty
+  precisa travar para a GPU e evita que o sistema mova essa memória no meio do jogo.
+- **Game Tune vale para qualquer jogo.** Antes era só para o Kyty. Agora, sempre que um jogo
+  abre pela Steam, a CPU vai para o modo desempenho e a memória é ajustada para jogos; tudo
+  volta ao normal quando você fecha o jogo.
+- **Overclock da GPU mais seguro.** Ao aplicar um overclock, a placa não passa mais por um
+  instante em que o clock novo roda com a voltagem antiga, mais baixa. Isso também vale quando
+  o overclock é reaplicado depois de suspender o sistema.
+- **Várias correções de estabilidade no driver de vídeo** vindas do MastaG (travamentos raros
+  ao desligar o driver, HDR10+ com mais de uma tela, e outras).
+
+Depois de atualizar o toolkit, reinstale o Combined Fix (ele compila o driver na hora, leva
+alguns minutos) e reinicie. O KytyPS5-Native se atualiza pelo próprio menu do toolkit.
+
+### Detalhes técnicos
+
+- **Overclock aplicado com segurança** (Combined / GFX1013 Fix, kernel 7.2.7): o patch 0028 do
+  amdgpu porta o 0010 do linux-cachyos-bc250 (kalpakprod, 16/12/2026). Ao aplicar clock e voltagem
+  da GPU, o clock novo não roda mais por um instante na voltagem antiga, mais baixa: a voltagem sobe
+  antes do clock e o clock desce antes da voltagem. O overclock restaurado depois de um resume ou
+  reset da GPU usa a mesma ordem.
+
+- **Correções de kernel do linux-cachyos-bc250 do MastaG** (Combined / GFX1013 Fix, kernel 7.2.7):
+  os patches 0024-0027 trazem para os ports do toolkit as correções de 2026-12-12 (PRs de
+  kalpakprod). O fault de 2 MiB da CPU (0015) não guarda mais um ponteiro solto do dispositivo
+  que o `bc250_huge_zap` podia usar depois de o driver ser desligado, e a checagem de limites
+  não dá mais a volta. Dividir uma janela de 2 MiB da GPU nas duas pontas confere as duas antes
+  de reescrever qualquer uma (0017). Também corrigidos: o evento de log EOP limpo junto com o
+  evento (0008), o ioctl de alinhamento DWORD serializado com a liberação do VMID (0019) e a
+  propriedade HDR10+ guardada por dispositivo (0020). Um segundo build do toolkit na mesma
+  árvore agora volta os arquivos do window map (0023) ao original, em vez de parar num patch
+  meio aplicado.
+
+- **Window map para o KytyPS5-Native** (Combined / GFX1013 Fix, kernel 7.2.7): patch 0023 do amdgpu,
+  o window map do linux-cachyos-bc250 de MastaG/erewego (`DRM_IOCTL_AMDGPU_BC250_WINMAP`) só no
+  módulo do driver. O Kyty (`KYTY_AMM_WINMAP`, ligado no GTA VI) mapeia os pedaços da memória do
+  jogo em lotes, com uma invalidação de TLB da GPU por lote, em vez de três syscalls e ~9
+  invalidações por pedaço. Sem o patch 0043 do núcleo do kernel, as invalidações da CPU são
+  agrupadas por faixa de pedaços vizinhos; o lote opcional de tabelas de página num só job ficou
+  de fora. Desligado no driver por padrão; o Game Tune (`WINMAP=1`) liga enquanto o serviço roda,
+  e o Kyty volta ao caminho antigo quando está desligado.
+
+- **Game Tune para todos os jogos** (Extras → T): o `bc250-kyty-tune` vira `bc250-game-tune` e
+  vale para tudo que a Steam inicia (jogos da Steam e atalhos não-Steam), mais uma lista de
+  processos para jogos abertos fora da Steam. Enquanto um jogo roda: governor da CPU em
+  performance, swappiness 10, junção de páginas grandes mais rápida e compactação proativa da
+  memória; com o KytyPS5-Native também páginas de 2 MiB para a memória dele e a interrupção da
+  GPU nas CPUs 13-15. Tudo volta aos valores anteriores quando o último jogo fecha. A instalação
+  substitui o serviço que era só do Kyty e mantém as configurações dele
+  (`/etc/bc250-game-tune.conf`); entra no Revert All, no Verify e nos serviços que o BC-250
+  Sleep reinicia ao acordar.
+
+- **Game Tune contra o exit 70 do KytyPS5-Native**: a instalação também sobe o limite de memória
+  travada (8 MiB → 12 GiB, após reiniciar) para o Kyty travar as páginas que a GPU lê da memória
+  do jogo (uma página movida pelo kernel para as filas da GPU do Kyty). Com o Kyty rodando: sem
+  compactação proativa nem khugepaged acelerado, workqueues do kernel nas CPUs 13-15, sem C-states
+  profundos em nenhuma CPU, e as threads do próprio Kyty (descompressão, leitura, áudio) limitadas a
+  4 das 16 vias do L3 pela alocação de cache da CPU (resctrl), para não expulsarem os dados do jogo
+  (`NO_MIGRATE`, `WQ_PIN`, `CSTATE`/`CSTATE_ALL`, `L3_CAT` no conf).
+- **amdgpu 0021/0022** (7.2.7, originais do toolkit): mapeamentos de CPU dos buffers da GPU começam
+  em endereços alinhados a 2 MiB, e o fault de 2 MiB espera um buffer ocupado em vez de cair para
+  4 KiB. Mais buffers dos jogos ganham páginas de 2 MiB com o `bc250_huge_fault`.
+  `amdgpu.bc250_thp_align=0` / `bc250_huge_wait=0` desligam.
+
 ## v1.15.0 — 2026-12-10
 
 **HDR10+ no Modo Jogo, sleep S3 de verdade, a barra de LED no WLED e o KytyPS5-Native pelo fork do toolkit:**

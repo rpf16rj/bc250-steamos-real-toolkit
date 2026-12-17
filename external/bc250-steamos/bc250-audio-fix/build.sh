@@ -373,7 +373,13 @@ if [ "$WITH_GFX1013" = 1 ]; then
         drivers/gpu/drm/amd/amdkfd/kfd_device_queue_manager.h \
         drivers/gpu/drm/amd/amdkfd/kfd_events.c \
         drivers/gpu/drm/amd/amdkfd/kfd_int_process_v10.c \
-        drivers/gpu/drm/amd/amdkfd/kfd_priv.h
+        drivers/gpu/drm/amd/amdkfd/kfd_priv.h \
+        drivers/gpu/drm/amd/amdgpu/Makefile \
+        drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c \
+        drivers/gpu/drm/amd/amdgpu/amdgpu_gem.h \
+        drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+    # 0023 adds these files: gone, so it applies again from the pristine tree
+    rm -f "$TREE"/drivers/gpu/drm/amd/amdgpu/amdgpu_bc250_winmap.[ch]
 fi
 
 # TTM NULL-page guard and SCLK range are always applied
@@ -411,6 +417,12 @@ MASTAG_LATE_PATCHES=(
     "$HERE/0018-amdgpu-dm-rgba8888.patch"
     "$HERE/0019-bc250-kfd-align-dword.patch"
     "$HERE/0020-bc250-hdr10plus-vsif.patch"
+    # linux-cachyos-bc250 fixes of 2026-12-12 for 0019 (ALIGN vs UNRESERVE_VMID) and 0020
+    # (HDR10+ property per device)
+    "$HERE/0026-bc250-kfd-align-lock.patch"
+    "$HERE/0027-bc250-hdr10plus-prop-per-device.patch"
+    # linux-cachyos-bc250 0010 of 2026-12-16 (kalpakprod #35): VID/clock order on OD commit
+    "$HERE/0028-bc250-od-commit-order.patch"
 )
 case "$BASE" in
     7.2.7|7.2.7-*)
@@ -527,8 +539,23 @@ case "$BASE" in
             "$HERE/0015-bc250-gem-huge-fault.patch"
             "$HERE/0016-bc250-vm-live-flush-ack.patch"
             "$HERE/0017-amdgpu-vm-keep-huge-remainder.patch"
+            # toolkit original: BO CPU mappings at 2 MiB-congruent addresses, so 0015's
+            # 2 MiB fault applies (amdgpu.bc250_thp_align=0 turns it off)
+            "$HERE/0021-bc250-thp-aligned-bo-mmap.patch"
+            # toolkit original: 0015's 2 MiB fault waits for a reserved BO like the 4 KiB one
+            # (amdgpu.bc250_huge_wait=0 turns it off)
+            "$HERE/0022-bc250-huge-fault-wait-reserved.patch"
+            # linux-cachyos-bc250 0044 (window map, DRM_IOCTL_AMDGPU_BC250_WINMAP) for
+            # amdgpu.ko alone: no 0043 (CPU zaps coalesced instead), no onejob batch.
+            # Off until amdgpu.bc250_winmap=1 (the game tune sets it while Kyty runs).
+            "$HERE/0023-bc250-amdgpu-window-map.patch"
+            # linux-cachyos-bc250 fixes of 2026-12-12 (PRs by kalpakprod): 0037/0040 for our
+            # 0015/0017 (huge_zap use-after-free, fault bounds wraparound, both split ends
+            # checked) and 0024 for our 0008 (EOP log event cleared with its event)
+            "$HERE/0024-bc250-huge-fault-remainder-fixes.patch"
+            "$HERE/0025-bc250-kfd-eop-event-clear.patch"
         ) ;;
-    *)  echo "note: Kyty VM patches 0010-0017 are 7.2.7-only; skipped on $BASE" ;;
+    *)  echo "note: Kyty VM patches 0010-0017/0021-0025 are 7.2.7-only; skipped on $BASE" ;;
 esac
 if [ "$WITH_GFX1013" = 1 ]; then
     for p in "${GFX1013_PATCHES[@]}"; do

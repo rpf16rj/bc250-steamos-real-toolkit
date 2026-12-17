@@ -7,6 +7,76 @@ before the toolkit adopted numbered releases.
 
 🇧🇷 Prefere português? Leia o [CHANGELOG.pt-br.md](./CHANGELOG.pt-br.md).
 
+## v1.16.0 — 2026-12-17
+
+**Faster, steadier GTA VI on KytyPS5-Native, and safer overclocking.**
+
+### What changes for you
+
+- **GTA VI runs better.** On a BC-250, the performance presets reached ~40 fps on average with
+  the new "window map", and the current Kyty build sits around 32 fps with far fewer stutters.
+  To get it, reinstall the **Combined Fix** (or GFX1013 Fix) from the toolkit, install the
+  **Game Tune** (Extras → T) and reboot.
+- **Fewer "exit 70" crashes in Kyty.** The Game Tune now allows the memory Kyty needs to lock
+  for the GPU and keeps the system from moving that memory mid-game.
+- **Game Tune works for every game.** It used to be Kyty-only. Now, whenever a game starts from
+  Steam, the CPU switches to performance mode and memory is tuned for gaming; everything goes
+  back to normal when you close the game.
+- **Safer GPU overclocking.** Applying an overclock no longer runs the new clock on the old,
+  lower voltage for a moment. The same goes for the overclock that is re-applied after sleep.
+- **Several video-driver stability fixes** from MastaG (rare crashes when the driver unloads,
+  HDR10+ with more than one display, and more).
+
+After updating the toolkit, reinstall the Combined Fix (it builds the driver on the spot, a few
+minutes) and reboot. KytyPS5-Native updates from the toolkit's own menu.
+
+### Technical details
+
+- **Safer overclock commits** (Combined / GFX1013 Fix, kernel 7.2.7): amdgpu patch 0028 ports
+  linux-cachyos-bc250 0010 (kalpakprod, 2026-12-16). Committing a GPU clock and voltage no longer
+  runs the new clock on the old, lower voltage for a moment: the voltage goes up before the clock,
+  and the clock goes down before the voltage. The overclock restored after a resume or GPU reset
+  uses the same order.
+
+- **Kernel fixes from MastaG's linux-cachyos-bc250** (Combined / GFX1013 Fix, kernel 7.2.7):
+  patches 0024-0027 carry the 2026-12-12 fixes (PRs by kalpakprod) into the toolkit's ports.
+  The 2 MiB CPU fault (0015) no longer keeps a bare device pointer that `bc250_huge_zap`
+  could use after a driver unbind, and its bounds check cannot wrap around. Splitting a 2 MiB
+  GPU window at both ends checks both before rewriting either (0017). Also fixed: an EOP log
+  event cleared with its event (0008), the DWORD alignment ioctl serialized with VMID release
+  (0019), and the HDR10+ property kept per device (0020). A second toolkit build on the same
+  tree now resets the window-map files (0023) instead of stopping on a half-applied patch.
+
+- **Window map for KytyPS5-Native** (Combined / GFX1013 Fix, kernel 7.2.7): amdgpu patch 0023,
+  MastaG/erewego's linux-cachyos-bc250 window map (`DRM_IOCTL_AMDGPU_BC250_WINMAP`) for the
+  driver module alone. Kyty (`KYTY_AMM_WINMAP`, on for GTA VI) maps its guest memory pieces in
+  batches with one GPU TLB flush per batch instead of three syscalls and ~9 flushes per piece.
+  Without upstream's kernel-core patch 0043 the CPU flushes are coalesced per range of adjacent
+  pieces; the opt-in one-job page-table batch is left out. Off in the driver by default; Game
+  Tune (`WINMAP=1`) turns it on while its service runs, and Kyty falls back to its old path when
+  it is off.
+
+- **Game Tune for every game** (Extras → T): `bc250-kyty-tune` becomes `bc250-game-tune` and
+  works for anything Steam starts (Steam games and non-Steam shortcuts) plus a process list for
+  games started outside Steam. While a game runs: CPU governor performance, swappiness 10,
+  faster huge-page collapse and proactive memory compaction; with KytyPS5-Native also 2 MiB
+  pages for its guest memory and the GPU interrupt on CPUs 13-15. Everything returns to the
+  previous values when the last game exits. Installing it replaces the Kyty-only service and
+  keeps its settings (`/etc/bc250-game-tune.conf`); it is part of Revert All, Verify and the
+  services BC-250 Sleep restarts after a wake.
+
+- **Game Tune vs KytyPS5-Native exit 70**: installing it also raises the memlock hard limit
+  (8 MiB → 12 GiB, after a reboot) so Kyty can lock the pages the GPU reads from guest memory
+  (a page the kernel moves stops Kyty's GPU queues). While Kyty runs: no proactive compaction or
+  fast khugepaged, kernel workqueues on CPUs 13-15, no deep C-states on any CPU, and Kyty's own
+  threads (decompression, file reads, audio) limited to 4 of the 16 L3 ways through the CPU's
+  cache allocation (resctrl), so they stop evicting the game's data (`NO_MIGRATE`, `WQ_PIN`,
+  `CSTATE`/`CSTATE_ALL`, `L3_CAT` in the conf).
+- **amdgpu 0021/0022** (7.2.7, toolkit originals): GPU buffer CPU mappings start at 2 MiB-congruent
+  addresses, and the 2 MiB CPU fault waits for a busy buffer instead of falling back to 4 KiB.
+  More of a game's buffers get 2 MiB pages with `bc250_huge_fault`. `amdgpu.bc250_thp_align=0` /
+  `bc250_huge_wait=0` turn them off.
+
 ## v1.15.0 — 2026-12-10
 
 **HDR10+ in Game Mode, real S3 sleep, the LED bar on WLED, and KytyPS5-Native from the toolkit's fork:**

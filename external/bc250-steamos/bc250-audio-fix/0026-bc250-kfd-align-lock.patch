@@ -1,0 +1,78 @@
+From: rpf16rj
+Subject: [PATCH] drm/amdgpu: BC-250 DWORD alignment serialized with UNRESERVE_VMID (linux-cachyos-bc250 0041)
+
+Upstream fix c030bafe for the toolkit's 0019: AMDGPU_VM_OP_BC250_ALIGN and
+AMDGPU_VM_OP_UNRESERVE_VMID of the same VM take vm->bc250_align_lock, so the
+reserved VMID cannot go back to the pool while it is being aligned.
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index abe4c0f..ac77f61 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -1332,18 +1332,24 @@ static int amdgpu_vm_bc250_align(struct amdgpu_device *adev, struct amdgpu_vm *v
+ 	if (flags & AMDGPU_VM_BC250_ALIGN_PROBE)
+ 		return amdgpu_bc250_gfx_vmid_align(adev, 0, false);
+ 
++	mutex_lock(&vm->bc250_align_lock);
+ 	mutex_lock(&id_mgr->lock);
+ 	if (vm->reserved_vmid[AMDGPU_GFXHUB(0)])
+ 		vmid = vm->reserved_vmid[AMDGPU_GFXHUB(0)] - id_mgr->ids;
+ 	mutex_unlock(&id_mgr->lock);
+-	if (!vmid)
++	if (!vmid) {
++		mutex_unlock(&vm->bc250_align_lock);
+ 		return -EINVAL;
++	}
+ 
+ 	r = amdgpu_bc250_gfx_vmid_align(adev, vmid, flags & AMDGPU_VM_BC250_ALIGN_DWORD);
+-	if (r)
++	if (r) {
++		mutex_unlock(&vm->bc250_align_lock);
+ 		return r;
++	}
+ 	vm->bc250_align_vmid = (flags & AMDGPU_VM_BC250_ALIGN_DWORD) ? vmid : 0;
+ 	*out = vmid;
++	mutex_unlock(&vm->bc250_align_lock);
+ 	return 0;
+ }
+ 
+@@ -3257,6 +3263,7 @@ int amdgpu_vm_init(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 	vm->generation = amdgpu_vm_generation(adev, NULL);
+ 
+ 	mutex_init(&vm->eviction_lock);
++	mutex_init(&vm->bc250_align_lock);
+ 	vm->evicting = false;
+ 	vm->tlb_fence_context = dma_fence_context_alloc(1);
+ 
+@@ -3465,6 +3472,7 @@ void amdgpu_vm_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
+ 	for (i = 0; i < AMDGPU_MAX_VMHUBS; i++) {
+ 		amdgpu_vmid_free_reserved(adev, vm, i);
+ 	}
++	mutex_destroy(&vm->bc250_align_lock);
+ 
+ 	ttm_lru_bulk_move_fini(&adev->mman.bdev, &vm->lru_bulk_move);
+ 
+@@ -3579,8 +3587,10 @@ int amdgpu_vm_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
+ 		/* We only have requirement to reserve vmid from gfxhub */
+ 		return amdgpu_vmid_alloc_reserved(adev, vm, AMDGPU_GFXHUB(0));
+ 	case AMDGPU_VM_OP_UNRESERVE_VMID:
++		mutex_lock(&vm->bc250_align_lock);
+ 		amdgpu_vm_bc250_align_drop(adev, vm);
+ 		amdgpu_vmid_free_reserved(adev, vm, AMDGPU_GFXHUB(0));
++		mutex_unlock(&vm->bc250_align_lock);
+ 		break;
+ 	default:
+ 		return -EINVAL;
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+index d356d51..25c9211 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+@@ -504,6 +504,8 @@ struct amdgpu_vm {
+ 	struct dma_fence	*bc250_last_pt[2];
+ 	/* BC-250: the reserved GFX-hub VMID AMDGPU_VM_OP_BC250_ALIGN set to DWORD, 0 for none */
+ 	unsigned int		bc250_align_vmid;
++	/* BC-250: AMDGPU_VM_OP_BC250_ALIGN against UNRESERVE_VMID of the same VM */
++	struct mutex		bc250_align_lock;
+ 
+ 	/* Memory partition number, -1 means any partition */
+ 	int8_t			mem_id;
