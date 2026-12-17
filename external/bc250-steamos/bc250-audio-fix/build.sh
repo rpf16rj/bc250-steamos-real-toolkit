@@ -823,6 +823,27 @@ case "$BASE" in
     *)  echo "note: MastaG 0039/0041/0042 ports are 7.2.7-only; skipped on $BASE" ;;
 esac
 
+# linux-cachyos-bc250 0046 (2026-12-17, #40): after a DSC modeset on a CH7218, read
+# DP_DSC_STATUS and re-detect if a decoder error survives clearing. Needs the relink
+# patch (--dsc) and goes last: its context is the whole stack's amdgpu_dm.c, which the
+# reset above brings back to pristine on every run.
+if [ "$WITH_DSC_HDMI21" = 1 ]; then
+    case "$BASE" in
+        7.2.7|7.2.7-*)
+            step "CH7218 DSC status check (0029, amdgpu.cs_dsc_check_ms)"
+            DSC_CHECK_PATCH=$HERE/0029-bc250-ch7218-dsc-status-check.patch
+            if patch -p1 -R --dry-run --fuzz=3 -s -f < "$DSC_CHECK_PATCH" >/dev/null 2>&1; then
+                echo "0029 already applied"
+            elif patch -p1 --dry-run --fuzz=3 -s -f < "$DSC_CHECK_PATCH" >/dev/null 2>&1; then
+                patch -p1 --fuzz=3 -s < "$DSC_CHECK_PATCH"
+                echo "0029 applied"
+            else
+                die "0029 neither applies nor reverses cleanly — tree has drifted; inspect by hand"
+            fi ;;
+        *)  echo "note: 0029 is 7.2.7-only; skipped on $BASE" ;;
+    esac
+fi
+
 if [ -z "$HDR_DIR" ]; then
 step "modules_prepare + config re-verify (runbook step 7)"
 relax_libbpf_host_tool_werror

@@ -7,6 +7,15 @@ before the toolkit adopted numbered releases.
 
 🇧🇷 Prefere português? Leia o [CHANGELOG.pt-br.md](./CHANGELOG.pt-br.md).
 
+## Unreleased
+
+- **CH7218 DSC noise fix** (Combined Fix with DSC, kernel 7.2.7): amdgpu patch 0029 ports
+  linux-cachyos-bc250 0046 (#40). After some warm reboots a CH7218 DP→HDMI 2.1 adapter shows
+  blocks of noise because its DSC decoder keeps an error. 2 s after each mode change that turns
+  DSC on, the driver reads the adapter's DSC status; an error is cleared and read again, and only
+  one that comes back forces a re-detect (same one as the relink, with its cooldown).
+  `amdgpu.cs_dsc_check_ms=0` turns it off.
+
 ## v1.16.0 — 2026-12-17
 
 **Faster, steadier GTA VI on KytyPS5-Native, and safer overclocking.**

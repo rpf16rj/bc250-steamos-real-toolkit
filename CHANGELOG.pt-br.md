@@ -7,6 +7,15 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
+## Não lançado
+
+- **Correção do ruído DSC no CH7218** (Combined Fix com DSC, kernel 7.2.7): o patch 0029 do amdgpu
+  porta o 0046 do linux-cachyos-bc250 (#40). Depois de algumas reinicializações a quente, o
+  adaptador CH7218 (DP→HDMI 2.1) mostra blocos de ruído porque o decodificador DSC dele fica com
+  um erro. 2 s depois de cada troca de modo que liga o DSC, o driver lê o status DSC do adaptador;
+  um erro é limpo e lido de novo, e só um erro que volta força uma nova detecção (a mesma do
+  relink, com o intervalo mínimo dele). `amdgpu.cs_dsc_check_ms=0` desliga.
+
 ## v1.16.0 — 2026-12-17
 
 **GTA VI mais rápido e mais estável no KytyPS5-Native, e overclock mais seguro.**
