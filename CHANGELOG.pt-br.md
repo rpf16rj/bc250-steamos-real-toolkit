@@ -7,12 +7,34 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
-## Não lançado
+## v1.17.0 — 2026-12-18
 
-- **Kyty: frames lisos com VRR, e o Miami6 não volta mais frames** (próximo build do Kyty). O Kyty
+**GTA VI mais liso em TVs com VRR, saídas Dolby Digital para qualquer conjunto de caixas e correção do CH7218.**
+
+### O que muda para você
+
+- **O GTA VI não engasga nem parece voltar frames acima de 40 fps.** Com TV ou monitor VRR, o jogo
+  agora acompanha a taxa de atualização em vez de ficar preso em 60 Hz, e a tela não mostra mais um
+  frame ainda sendo desenhado. Atualize o KytyPS5-Native pelo menu do toolkit.
+- **Duas novas saídas de som para o Dolby Digital pela HDMI**: "Dolby Digital 5.1" e "Dolby 5.1
+  Virtual (For 2.1 Systems)". A segunda é para 2 caixas + sub: as vozes do center vão para as duas
+  caixas, e os sons de trás se espalham para além das caixas, como numa soundbar. Escolha qualquer
+  uma nas configurações de som da Steam ou do KDE; elas aparecem sempre.
+- **O som no Modo Jogo continua na TV/receiver.** Um DualSense ou DS5 Bridge no USB não rouba mais o
+  som, e entrar no Modo Jogo não derruba mais o Dolby Digital para estéreo comum.
+- **Adaptador CH7218 (DP → HDMI 2.1 com DSC):** os blocos de ruído depois de alguns reboots foram
+  corrigidos.
+- **BC-250 Sleep** atualizado para o v1.2.4 do superkeka.
+
+Para ganhar as mudanças de som, rode de novo a instalação do **HDMI AC-3 Surround**. Para a correção
+do CH7218, reinstale o **Combined Fix com DSC** e reinicie.
+
+### Detalhes técnicos
+
+- **Kyty: frames seguem o VRR, e o GTA VI não volta mais frames** (build do Kyty de 2026-12-18). O Kyty
   do toolkit era compilado sem o "direct present" (faltavam xcb-dri3/xcb-present no container de
   build), então nunca via o VRR do gamescope e ficava num ritmo fixo de 60 Hz: entre 40 e 60 fps os
-  frames alternavam 16 e 33 ms. Agora ele segue o VRR. O Miami6 (PPSA38500) também volta a mostrar a
+  frames alternavam 16 e 33 ms. Agora ele segue o VRR. O GTA VI (PPSA38500) também volta a mostrar a
   imagem por uma cópia em vez dos novos imports diretos (padrão desde o último merge do MastaG), que
   podiam mostrar um frame ainda sendo redesenhado e davam a impressão de a imagem voltar.
 

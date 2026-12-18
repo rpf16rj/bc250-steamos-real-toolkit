@@ -7,12 +7,33 @@ before the toolkit adopted numbered releases.
 
 🇧🇷 Prefere português? Leia o [CHANGELOG.pt-br.md](./CHANGELOG.pt-br.md).
 
-## Unreleased
+## v1.17.0 — 2026-12-18
 
-- **Kyty: smooth frames under VRR, and Miami6 no longer jumps back** (next Kyty build). The
+**Smoother GTA VI on VRR TVs, Dolby Digital outputs for any speaker setup, and a CH7218 fix.**
+
+### What changes for you
+
+- **GTA VI no longer stutters or seems to jump back above 40 fps.** With a VRR TV or monitor the
+  game now follows its refresh rate instead of a fixed 60 Hz, and the picture no longer shows a
+  frame that is still being drawn. Update KytyPS5-Native from the toolkit's menu.
+- **Two new sound outputs for HDMI Dolby Digital**: "Dolby Digital 5.1" and "Dolby 5.1 Virtual
+  (For 2.1 Systems)". The second one is for two speakers and a sub: voices from the center go to
+  both speakers, and sounds from behind are spread wider than the speakers, like a soundbar. Pick
+  either one in Steam's or KDE's sound settings; they are always listed.
+- **Sound in Game Mode stays on the TV/receiver.** A DualSense or DS5 Bridge on USB no longer
+  steals the sound, and entering Game Mode no longer drops Dolby Digital back to plain stereo.
+- **CH7218 adapter (DP → HDMI 2.1 with DSC):** the blocks of noise after some reboots are fixed.
+- **BC-250 Sleep** updated to superkeka's v1.2.4.
+
+To get the sound changes, re-run the **HDMI AC-3 Surround** install. For the CH7218 fix, reinstall
+the **Combined Fix with DSC** and reboot.
+
+### Technical details
+
+- **Kyty: frames follow VRR, and GTA VI no longer jumps back** (Kyty build of 2026-12-18). The
   toolkit's Kyty was built without direct present (xcb-dri3/xcb-present were missing from the build
   container), so it never saw gamescope's VRR and kept a fixed 60 Hz cadence: between 40 and 60 fps
-  frames alternated 16 and 33 ms. It now follows VRR. Miami6 (PPSA38500) also shows its frames
+  frames alternated 16 and 33 ms. It now follows VRR. GTA VI (PPSA38500) also shows its frames
   through a copy again instead of the new direct imports (default since the last MastaG merge),
   which could show a frame being redrawn and made the picture seem to go back.
 
