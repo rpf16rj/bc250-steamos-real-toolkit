@@ -9,6 +9,13 @@ before the toolkit adopted numbered releases.
 
 ## Unreleased
 
+- **Kyty: smooth frames under VRR, and Miami6 no longer jumps back** (next Kyty build). The
+  toolkit's Kyty was built without direct present (xcb-dri3/xcb-present were missing from the build
+  container), so it never saw gamescope's VRR and kept a fixed 60 Hz cadence: between 40 and 60 fps
+  frames alternated 16 and 33 ms. It now follows VRR. Miami6 (PPSA38500) also shows its frames
+  through a copy again instead of the new direct imports (default since the last MastaG merge),
+  which could show a frame being redrawn and made the picture seem to go back.
+
 - **HDMI audio stays the default in Game Mode** (HDMI AC-3 Surround): a DS5 Bridge or a DualSense on
   USB brings its own USB sound card, which could become the default output in Game Mode, so Steam's
   sounds went to the controller. The AC-3 output now always wins unless you pick another output by

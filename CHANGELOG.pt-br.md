@@ -9,6 +9,13 @@ como histórico datado de antes da adoção de versões numeradas.
 
 ## Não lançado
 
+- **Kyty: frames lisos com VRR, e o Miami6 não volta mais frames** (próximo build do Kyty). O Kyty
+  do toolkit era compilado sem o "direct present" (faltavam xcb-dri3/xcb-present no container de
+  build), então nunca via o VRR do gamescope e ficava num ritmo fixo de 60 Hz: entre 40 e 60 fps os
+  frames alternavam 16 e 33 ms. Agora ele segue o VRR. O Miami6 (PPSA38500) também volta a mostrar a
+  imagem por uma cópia em vez dos novos imports diretos (padrão desde o último merge do MastaG), que
+  podiam mostrar um frame ainda sendo redesenhado e davam a impressão de a imagem voltar.
+
 - **O áudio HDMI continua como saída padrão no Modo Jogo** (HDMI AC-3 Surround): o DS5 Bridge ou um
   DualSense no USB trazem uma placa de som USB própria, que podia virar a saída padrão no Modo Jogo,
   e o som da Steam ia para o controle. Agora a saída AC-3 sempre ganha, a menos que você escolha
