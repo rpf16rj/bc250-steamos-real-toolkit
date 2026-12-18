@@ -84,29 +84,26 @@ device as the output:
 
 Your receiver should now show Dolby Digital when audio plays.
 
-### AC-3 5.1, 3.1 and 2.0 outputs (toolkit install)
+### Dolby Digital 5.1 and 5.1 Virtual outputs (toolkit install)
 
-The toolkit's install (`ac3-user-setup.sh install`) also adds three outputs that feed the
+The toolkit's install (`ac3-user-setup.sh install`) also adds two outputs that feed the
 same AC-3 5.1 sink, listed like devices (the HDMI card's own AC-3 sink only shows as a
 profile of the card):
 
 - **Dolby Digital 5.1** — the full 5.1; the games' side channels go to the stream's
   rear pair.
-
-- **Dolby Digital 3.1 (Front + Center + Sub)** — PipeWire's channel mixer folds the games'
-  surround channels into front left/right (-3 dB); center and LFE stay as they are.
-- **Dolby Digital 3.1 (Virtual Surround)** — like 3.1, but each surround channel also
-  reaches the opposite front speaker low-passed, delayed 0.27 ms and inverted (crosstalk
+- **Dolby 5.1 Virtual (For 2.1 Systems)** — two speakers and a sub: the center goes to
+  both speakers at -3 dB, and each surround channel goes to its own speaker at -3 dB
+  and, low-passed, delayed 0.27 ms and inverted, to the other one (crosstalk
   cancellation, as a soundbar's virtual surround does), with its highs shelved down, so
-  it sounds wider than the speakers. A PipeWire filter-chain (`ac3-outputs.sh`).
-- **Dolby Digital Stereo** — everything mixed into front left/right (center -3 dB, LFE
-  mixed in).
+  it sounds wider than the speakers. LFE stays on the sub. A PipeWire filter-chain
+  (`ac3-outputs.sh`).
 
 The receiver still gets a Dolby Digital 5.1 stream (its unused channels silent), so
 nothing switches when you change outputs: pick one in Steam's audio settings like
-any other output. They always stay listed, whatever the card's profile: each is a
-`pw-loopback` that WirePlumber never links (a linked loopback unloads itself when its
-target goes away). `ac3-outputs.sh`, run by the user service `bc250-ac3-outputs.service`
+any other output. They always stay listed, whatever the card's profile: WirePlumber
+never links their playback side (a linked loopback unloads itself when its target goes
+away). `ac3-outputs.sh`, run by the user service `bc250-ac3-outputs.service`
 (copied to `~/.local/share/bc250-ac3/`), links them port by port to the AC-3 sink
 whenever it exists, and if one of them is picked while the card is on another profile
 (e.g. stereo PCM) it switches the card back to AC-3. Revert removes them.

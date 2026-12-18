@@ -14,9 +14,9 @@ OUTPUTS_UNIT="bc250-ac3-outputs.service"
 OUTPUTS_DIR="${HOME}/.local/share/bc250-ac3"
 OUTPUTS_SRC="$(dirname "$(readlink -f "$0")")/ac3-outputs.sh"
 
-# Three sinks that always stay listed (Steam, KDE), all feeding the AC-3 5.1 sink (same
-# Dolby Digital stream): "Dolby Digital 5.1", "Dolby Digital 3.1 (Front + Center + Sub)",
-# "Dolby Digital Stereo". ac3-outputs.sh runs them and links them to the AC-3 sink
+# Two sinks that always stay listed (Steam, KDE), both feeding the AC-3 5.1 sink (same
+# Dolby Digital stream): "Dolby Digital 5.1" and "Dolby 5.1 Virtual (For 2.1 Systems)".
+# ac3-outputs.sh runs them and links them to the AC-3 sink
 # whenever it exists; picking one while the card is on stereo PCM switches it back.
 
 remove_old_outputs() {
@@ -44,7 +44,7 @@ install_downmix() {
     install -m 0755 "$OUTPUTS_SRC" "$OUTPUTS_DIR/ac3-outputs.sh"
     cat > "$UNIT_DIR/$OUTPUTS_UNIT" << UNITEOF
 [Unit]
-Description=BC-250 Dolby Digital outputs (5.1, 3.1, stereo into the AC-3 sink)
+Description=BC-250 Dolby Digital outputs (5.1 and 5.1 Virtual into the AC-3 sink)
 After=pipewire.service wireplumber.service
 PartOf=pipewire.service
 StartLimitIntervalSec=0
@@ -187,7 +187,7 @@ WPEOF
             echo "SINK=$ac3_sink"
             install_downmix "$ac3_sink"
             pactl set-default-sink "$ac3_sink" 2>/dev/null || true
-            pactl list sinks short 2>/dev/null | grep -q "bc250-ac3-3.1" && echo "DOWNMIX=5.1,3.1,2.0,3.1v" || echo "DOWNMIX="
+            pactl list sinks short 2>/dev/null | grep -q "bc250-ac3-5.1v" && echo "DOWNMIX=5.1,5.1v" || echo "DOWNMIX="
             echo "SUCCESS"
         else
             echo "ERROR: AC-3 profile selected but no sink created"

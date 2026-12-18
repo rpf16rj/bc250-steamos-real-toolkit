@@ -21,14 +21,12 @@ before the toolkit adopted numbered releases.
   sounds went to the controller. The AC-3 output now always wins unless you pick another output by
   hand. Re-run the AC-3 install to get it.
 
-- **Dolby Digital 5.1, 3.1 and Stereo outputs** (HDMI AC-3 Surround): three outputs listed like
-  devices in Steam's and KDE's audio settings, all on the same Dolby Digital stream: "Dolby Digital
-  5.1", "Dolby Digital 3.1 (Front + Center + Sub)" for 2 speakers + center + sub, and "Dolby
-  Digital Stereo". 3.1 and Stereo mix the games' surround channels into the front speakers; a
-  fourth, "Dolby Digital 3.1 (Virtual Surround)", also widens them past the speakers (crosstalk
-  cancellation, as on a soundbar). They
-  never disappear: picking one while the HDMI card is on stereo PCM switches it back to Dolby
-  Digital. Re-run the AC-3 install to get them.
+- **Dolby Digital 5.1 and 5.1 Virtual outputs** (HDMI AC-3 Surround): two outputs listed like
+  devices in Steam's and KDE's audio settings, both on the same Dolby Digital stream: "Dolby Digital
+  5.1", and "Dolby 5.1 Virtual (For 2.1 Systems)" for two speakers and a sub, which puts the center
+  on both speakers and widens the surround channels past them (crosstalk cancellation, as on a
+  soundbar). They never disappear: picking one while the HDMI card is on stereo PCM switches it
+  back to Dolby Digital. Re-run the AC-3 install to get them.
 - **HDMI AC-3 Surround stays on Dolby Digital in Game Mode**: entering Game Mode could drop the
   HDMI card to stereo PCM (the card re-picks its profile when the screen re-initializes, and
   stereo ranked higher). AC-3 now ranks first.
