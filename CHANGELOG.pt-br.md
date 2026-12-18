@@ -7,37 +7,54 @@ como histórico datado de antes da adoção de versões numeradas.
 
 🇺🇸 Prefer English? Read the [CHANGELOG.md](./CHANGELOG.md).
 
-## v1.17.0 — 2026-12-17
+## v1.17.0 — 2026-12-18
 
-**GTA VI de volta aos 38–40 fps, modo PS5 Pro pela Steam e correção de imagem no adaptador CH7218.**
+**GTA VI mais liso em TVs com VRR, saídas Dolby Digital para qualquer conjunto de caixas e correção do CH7218.**
 
 ### O que muda para você
 
-- **GTA VI mais rápido de novo.** Com o KytyPS5-Native atual do fork do toolkit, os presets de
-  desempenho voltaram para uma média de 38–40 fps no BC-250 (na v1.16.0 eram ~32). O jogo agora
-  pede 120 Hz sozinho, o que acerta o ritmo dos frames. Atualize o Kyty pelo menu Emuladores.
-- **Modo PS5 Pro pela Steam (experimental).** A nova opção Emuladores → P cria um segundo atalho,
-  "<jogo> (PS5 Pro)", para cada jogo do Kyty que tem suporte ao PS5 Pro (GTA VI e GT7 têm). Os
-  atalhos normais continuam. O modo Pro pesa mais na GPU e pode rodar mais lento ou nem rodar;
-  a mesma opção remove os atalhos Pro. Feche a Steam antes de usar.
-- **Sem blocos de ruído na imagem com adaptador CH7218** (DP→HDMI 2.1, 4K 120 Hz com DSC). Depois
-  de algumas reinicializações, o adaptador podia ficar mostrando quadrados de ruído; agora o
-  driver percebe e reconecta a tela sozinho.
-- **BC-250 Sleep atualizado** para a versão mais recente do superkeka.
+- **O GTA VI não engasga nem parece voltar frames acima de 40 fps.** Com TV ou monitor VRR, o jogo
+  agora acompanha a taxa de atualização em vez de ficar preso em 60 Hz, e a tela não mostra mais um
+  frame ainda sendo desenhado. Atualize o KytyPS5-Native pelo menu do toolkit.
+- **Duas novas saídas de som para o Dolby Digital pela HDMI**: "Dolby Digital 5.1" e "Dolby 5.1
+  Virtual (For 2.1 Systems)". A segunda é para 2 caixas + sub: as vozes do center vão para as duas
+  caixas, e os sons de trás se espalham para além das caixas, como numa soundbar. Escolha qualquer
+  uma nas configurações de som da Steam ou do KDE; elas aparecem sempre.
+- **O som no Modo Jogo continua na TV/receiver.** Um DualSense ou DS5 Bridge no USB não rouba mais o
+  som, e entrar no Modo Jogo não derruba mais o Dolby Digital para estéreo comum.
+- **Adaptador CH7218 (DP → HDMI 2.1 com DSC):** os blocos de ruído depois de alguns reboots foram
+  corrigidos.
+- **BC-250 Sleep** atualizado para o v1.2.4 do superkeka.
 
-Depois de atualizar o toolkit, reinstale o Combined Fix (ele compila o driver na hora, leva
-alguns minutos) e reinicie. O KytyPS5-Native se atualiza pelo próprio menu do toolkit.
+Para ganhar as mudanças de som, rode de novo a instalação do **HDMI AC-3 Surround**. Para a correção
+do CH7218, reinstale o **Combined Fix com DSC** e reinicie.
 
 ### Detalhes técnicos
 
+- **Kyty: frames seguem o VRR, e o GTA VI não volta mais frames** (build do Kyty de 2026-12-18). O Kyty
+  do toolkit era compilado sem o "direct present" (faltavam xcb-dri3/xcb-present no container de
+  build), então nunca via o VRR do gamescope e ficava num ritmo fixo de 60 Hz: entre 40 e 60 fps os
+  frames alternavam 16 e 33 ms. Agora ele segue o VRR. O GTA VI (PPSA38500) também volta a mostrar a
+  imagem por uma cópia em vez dos novos imports diretos (padrão desde o último merge do MastaG), que
+  podiam mostrar um frame ainda sendo redesenhado e davam a impressão de a imagem voltar.
+
+- **O áudio HDMI continua como saída padrão no Modo Jogo** (HDMI AC-3 Surround): o DS5 Bridge ou um
+  DualSense no USB trazem uma placa de som USB própria, que podia virar a saída padrão no Modo Jogo,
+  e o som da Steam ia para o controle. Agora a saída AC-3 sempre ganha, a menos que você escolha
+  outra à mão. Rode a instalação do AC-3 de novo para ganhar isso.
+
+- **Saídas Dolby Digital 5.1 e 5.1 Virtual** (HDMI AC-3 Surround): duas saídas que aparecem como
+  dispositivos nas configurações de áudio da Steam e do KDE, no mesmo sinal Dolby Digital: "Dolby
+  Digital 5.1" e "Dolby 5.1 Virtual (For 2.1 Systems)" para 2 caixas + sub, que coloca o center nas
+  duas caixas e abre os canais surround para além delas (cancelamento de crosstalk, como numa
+  soundbar). Elas nunca somem: escolher uma enquanto a placa HDMI está em estéreo PCM volta a placa
+  para Dolby Digital. Rode a instalação do AC-3 de novo para ganhar as duas.
+- **HDMI AC-3 Surround continua em Dolby Digital no Modo Jogo**: ao entrar no Modo Jogo, a placa
+  HDMI podia cair para estéreo PCM (ela escolhe o perfil de novo quando a tela reinicia, e o
+  estéreo tinha prioridade maior). Agora o AC-3 vem primeiro.
+
 - **BC-250 Sleep v1.2.4** (Extras → S): fixado no v1.2.4 do superkeka (com checksum). Os scripts
   de sleep são os mesmos do v1.2.3; o pacote do plugin Decky agora informa o repositório dele.
-
-- **Atalhos PS5 Pro para o KytyPS5-Native** (Emuladores → P, experimental): cria um atalho
-  "<jogo> (PS5 Pro)" na Steam ao lado de cada jogo do Kyty cujo `param.json` tem o bit de PS5 Pro,
-  iniciado com `--ps5-pro` (o script do fork transforma isso no `--trinity` do Kyty, com upscaler
-  PSSR Linear, FSR ou DLSS). Os atalhos normais continuam; `r` na mesma opção remove os novos. A
-  Steam precisa estar fechada enquanto os atalhos são gravados.
 
 - **Correção do ruído DSC no CH7218** (Combined Fix com DSC, kernel 7.2.7): o patch 0029 do amdgpu
   porta o 0046 do linux-cachyos-bc250 (#40). Depois de algumas reinicializações a quente, o

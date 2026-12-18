@@ -6,6 +6,70 @@
 ACTION="${1:-install}"
 WP_CONF_DIR="${HOME}/.config/wireplumber/wireplumber.conf.d"
 WP_CONF="${WP_CONF_DIR}/ac3-profile.conf"
+# Earlier builds: loopbacks in PipeWire's own config, then one unit per output. Both removed on install.
+PW_DOWNMIX_CONF="${HOME}/.config/pipewire/pipewire.conf.d/bc250-ac3-downmix.conf"
+OLD_UNITS="bc250-ac3-out-5.1.service bc250-ac3-out-3.1.service bc250-ac3-out-2.0.service"
+UNIT_DIR="${HOME}/.config/systemd/user"
+OUTPUTS_UNIT="bc250-ac3-outputs.service"
+OUTPUTS_DIR="${HOME}/.local/share/bc250-ac3"
+OUTPUTS_SRC="$(dirname "$(readlink -f "$0")")/ac3-outputs.sh"
+
+# Two sinks that always stay listed (Steam, KDE), both feeding the AC-3 5.1 sink (same
+# Dolby Digital stream): "Dolby Digital 5.1" and "Dolby 5.1 Virtual (For 2.1 Systems)".
+# ac3-outputs.sh runs them and links them to the AC-3 sink
+# whenever it exists; picking one while the card is on stereo PCM switches it back.
+
+remove_old_outputs() {
+    local u changed=0
+    for u in $OLD_UNITS; do
+        if [[ -f "$UNIT_DIR/$u" ]]; then
+            systemctl --user disable --now "$u" >/dev/null 2>&1 || true
+            rm -f "$UNIT_DIR/$u"; changed=1
+        fi
+    done
+    (( changed )) && systemctl --user daemon-reload
+    if [[ -f "$PW_DOWNMIX_CONF" ]]; then
+        rm -f "$PW_DOWNMIX_CONF"
+        systemctl --user restart pipewire pipewire-pulse wireplumber 2>/dev/null || true
+        sleep 4
+    fi
+}
+
+# install_downmix <AC-3 sink>
+install_downmix() {
+    local target="$1"
+    remove_old_outputs
+    [[ -f "$OUTPUTS_SRC" ]] || { echo "WARN: $OUTPUTS_SRC missing, outputs not installed"; return 0; }
+    mkdir -p "$UNIT_DIR" "$OUTPUTS_DIR"
+    install -m 0755 "$OUTPUTS_SRC" "$OUTPUTS_DIR/ac3-outputs.sh"
+    cat > "$UNIT_DIR/$OUTPUTS_UNIT" << UNITEOF
+[Unit]
+Description=BC-250 Dolby Digital outputs (5.1 and 5.1 Virtual into the AC-3 sink)
+After=pipewire.service wireplumber.service
+PartOf=pipewire.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=${OUTPUTS_DIR}/ac3-outputs.sh ${target}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=pipewire.service
+UNITEOF
+    systemctl --user daemon-reload
+    systemctl --user enable "$OUTPUTS_UNIT" >/dev/null 2>&1 || true
+    systemctl --user restart "$OUTPUTS_UNIT" 2>/dev/null || true
+    sleep 3
+}
+
+remove_downmix() {
+    remove_old_outputs
+    systemctl --user disable --now "$OUTPUTS_UNIT" >/dev/null 2>&1 || true
+    rm -f "$UNIT_DIR/$OUTPUTS_UNIT"
+    rm -rf "$OUTPUTS_DIR"
+    systemctl --user daemon-reload
+}
 
 case "$ACTION" in
     install)
@@ -61,6 +125,25 @@ monitor.alsa.rules = [
         # Collect one AC3 frame (1536 samples) before starting playback,
         # else the a52 plugin EPIPEs on startup.
         api.alsa.start-delay = 1536
+        # The default output when nothing was chosen: above any USB device. A DS5
+        # Bridge (or a DualSense on USB) brings a USB sound card that otherwise wins
+        # in Game Mode, and Steam's UI sounds go to the controller instead of HDMI.
+        priority.session = 3000
+        priority.driver = 3000
+      }
+    }
+  }
+  {
+    matches = [
+      {
+        node.name = "~alsa_output.usb-Sony_Interactive_Entertainment_DualSense.*"
+      }
+    ]
+    actions = {
+      update-props = {
+        # Still selectable by hand (headphones on the controller), never the automatic default.
+        priority.session = 100
+        priority.driver = 100
       }
     }
   }
@@ -102,6 +185,9 @@ WPEOF
         if [[ -n "$ac3_sink" ]]; then
             pactl set-default-sink "$ac3_sink" 2>/dev/null
             echo "SINK=$ac3_sink"
+            install_downmix "$ac3_sink"
+            pactl set-default-sink "$ac3_sink" 2>/dev/null || true
+            pactl list sinks short 2>/dev/null | grep -q "bc250-ac3-5.1v" && echo "DOWNMIX=5.1,5.1v" || echo "DOWNMIX="
             echo "SUCCESS"
         else
             echo "ERROR: AC-3 profile selected but no sink created"
@@ -110,8 +196,9 @@ WPEOF
         ;;
 
     revert)
-        # Remove WirePlumber config
+        # Remove WirePlumber config and the downmix sinks
         rm -f "$WP_CONF"
+        remove_downmix
 
         # Restart WirePlumber
         systemctl --user restart wireplumber 2>/dev/null || true

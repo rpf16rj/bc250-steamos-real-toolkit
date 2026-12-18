@@ -3932,7 +3932,7 @@ install_ac3_surround() {
     print_info "Installing WirePlumber config and selecting AC-3 profile..."
     local user_output
     user_output=$(sudo -u "$REAL_USER" env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" bash "$AC3_USER_SCRIPT" install 2>&1 || true)
-    echo "$user_output" | grep -v "^CARD=\|^SINK=\|^SUCCESS=\|^ERROR=\|^REVERTED=" || true
+    echo "$user_output" | grep -v "^CARD=\|^SINK=\|^SUCCESS=\|^ERROR=\|^REVERTED=\|^DOWNMIX=" || true
 
     local card_name ac3_sink
     card_name=$(echo "$user_output" | grep "^CARD=" | cut -d= -f2)
@@ -3943,6 +3943,10 @@ install_ac3_surround() {
         print_info "Default sink set to: $ac3_sink"
         print_info "Receiver should show Dolby Digital (DD/DD+) when audio plays."
         print_info "The sink stays active for 1 hour after last sound to prevent PCM fallback."
+        if echo "$user_output" | grep -q "^DOWNMIX=5.1"; then
+            print_info "Outputs: \"Dolby Digital 5.1\" and \"Dolby 5.1 Virtual (For 2.1 Systems)\" (Steam's or KDE's"
+            print_info "audio settings): same Dolby Digital stream; Virtual puts the surround and center on 2 speakers + sub."
+        fi
     else
         print_error "AC-3 installation failed."
         echo "$user_output" | grep "^ERROR:" | sed 's/^ERROR:/  Error:/' || true
@@ -8089,40 +8093,6 @@ kyty_hlx_proton() {
 # first run of a new version. The nightly ships kytyps5-setup-helix-dlss.sh
 # without +x, which breaks --setup-helix-dlss and makes the first-start DLSS
 # setup skip silently — fix the mode on that copy (re-done after updates).
-# PS5 Pro shortcuts: a "(PS5 Pro)" twin of each KytyPS5-Native shortcut whose game has the
-# PS5 Pro bit, launched with --ps5-pro=<PSSR upscaler> (the fork's kytyps5-run.sh turns it into
-# Kyty's experimental --trinity). The originals are left as they are; remove drops only the twins.
-KYTY_PRO_PY="$SCRIPT_DIR/external/bc250-steamos/bc250-kyty-pro/kyty-pro-shortcuts.py"
-
-kyty_pro_shortcuts() {
-    print_step "KYTY" "PS5 Pro shortcuts (experimental PS5 Pro mode)"
-    local img; img=$(kyty_appimage)
-    [[ -n "$img" ]] || { print_error "KytyPS5-Native is not installed."; return 1; }
-    [[ "$(kyty_source)" == "$KYTY_FORK_REPO" ]] || print_warning "--ps5-pro needs the ${KYTY_FORK_REPO%%/*} fork's AppImage; MastaG's nightly ignores it."
-    if pgrep -x steam >/dev/null; then
-        print_error "Steam is running — it rewrites shortcuts.vdf from memory."
-        print_info  "Fully quit Steam (Desktop Mode: Steam → Exit), then re-run this option."
-        return 0
-    fi
-    local vdf; vdf=$(ls -1 "$REAL_HOME"/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null | head -n1 || true)
-    [[ -n "$vdf" ]] || { print_info "No shortcuts.vdf — add the games first (Sync PS5 games to Steam)."; return 0; }
-    echo -e "  ${DIM}  PS5 Pro mode is experimental: the game renders its Pro path, heavier on the GPU.${RESET}"
-    echo -e "  ${DIM}  PSSR upscaler: 1) Linear (default)  2) FSR  3) DLSS  r) remove the PS5 Pro shortcuts${RESET}"
-    local c pssr=Linear args=()
-    read -rp "  Choice [Enter = 1]: " c
-    case "$c" in
-        2) pssr=FSR ;;
-        3) pssr=DLSS ;;
-        r|R) args=(--remove) ;;
-    esac
-    [[ ${#args[@]} -gt 0 ]] || args=(--pssr "$pssr" --emu "$REAL_HOME/.local/share/KytyPS5-Native/appimage/kyty_emulator")
-    [[ -x "$REAL_HOME/.local/share/KytyPS5-Native/appimage/kyty_emulator" ]] || kyty_user_copy "$img"
-    print_info "Reading each game's param.json (a large .zar can take a minute)..."
-    runuser -u "$REAL_USER" -- env HOME="$REAL_HOME" python3 -I "$KYTY_PRO_PY" --vdf "$vdf" "${args[@]}" || {
-        print_error "Steam shortcut writer failed."; return 1; }
-    print_success "Done. Start Steam again; the twins show as \"<game> (PS5 Pro)\" under Non-Steam games."
-}
-
 kyty_user_copy() {
     local img=$1
     local copy="$REAL_HOME/.local/share/KytyPS5-Native/appimage"
@@ -8473,7 +8443,6 @@ run_emulators_menu() {
         print_item "7" "Revert Lichii"               "Remove Lichii via upstream uninstaller"
         print_item "8" "EmuDeck Installer"           "Download official installer to Desktop (all other emulators)"
         print_item "9" "KytyPS5 Helix DLSS setup"    "One-time HLX DLSS build (FSR4 needs no setup)"
-        print_item "P" "KytyPS5 PS5 Pro shortcuts"   "\"(PS5 Pro)\" Steam shortcuts for Pro-capable games (experimental)"
         print_item "0" "Back" ""
         echo ""
         echo -e "  ${BOLD}${CYAN}═════════════════════════════════════════════════════════════════════${RESET}"
@@ -8489,7 +8458,6 @@ run_emulators_menu() {
             7) revert_lichii;         press_enter ;;
             8) install_emudeck;       press_enter ;;
             9) kyty_setup_helix_dlss; press_enter ;;
-            p|P) kyty_pro_shortcuts;  press_enter ;;
             0) return 0 ;;
             *)
                 print_error "Invalid selection: '$emu_choice'"

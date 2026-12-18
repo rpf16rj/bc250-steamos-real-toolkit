@@ -7,37 +7,53 @@ before the toolkit adopted numbered releases.
 
 🇧🇷 Prefere português? Leia o [CHANGELOG.pt-br.md](./CHANGELOG.pt-br.md).
 
-## v1.17.0 — 2026-12-17
+## v1.17.0 — 2026-12-18
 
-**GTA VI back at 38–40 fps, PS5 Pro mode from Steam, and a picture fix for the CH7218 adapter.**
+**Smoother GTA VI on VRR TVs, Dolby Digital outputs for any speaker setup, and a CH7218 fix.**
 
 ### What changes for you
 
-- **GTA VI is faster again.** With the toolkit fork's current KytyPS5-Native, the performance
-  presets are back at 38–40 fps on average on a BC-250 (~32 in v1.16.0). The game now asks for
-  120 Hz itself, which fixes its frame pacing. Update Kyty from the Emulators menu.
-- **PS5 Pro mode from Steam (experimental).** The new Emulators → P option adds a second shortcut,
-  "<game> (PS5 Pro)", for each Kyty game that supports the PS5 Pro (GTA VI and GT7 do). Your
-  normal shortcuts stay. Pro mode is heavier on the GPU and may run slower or not at all; the same
-  option removes the Pro shortcuts. Close Steam before using it.
-- **No more blocks of noise with a CH7218 adapter** (DP→HDMI 2.1, 4K 120 Hz with DSC). After some
-  reboots the adapter could keep showing squares of noise; the driver now notices and reconnects
-  the display by itself.
-- **BC-250 Sleep updated** to superkeka's latest release.
+- **GTA VI no longer stutters or seems to jump back above 40 fps.** With a VRR TV or monitor the
+  game now follows its refresh rate instead of a fixed 60 Hz, and the picture no longer shows a
+  frame that is still being drawn. Update KytyPS5-Native from the toolkit's menu.
+- **Two new sound outputs for HDMI Dolby Digital**: "Dolby Digital 5.1" and "Dolby 5.1 Virtual
+  (For 2.1 Systems)". The second one is for two speakers and a sub: voices from the center go to
+  both speakers, and sounds from behind are spread wider than the speakers, like a soundbar. Pick
+  either one in Steam's or KDE's sound settings; they are always listed.
+- **Sound in Game Mode stays on the TV/receiver.** A DualSense or DS5 Bridge on USB no longer
+  steals the sound, and entering Game Mode no longer drops Dolby Digital back to plain stereo.
+- **CH7218 adapter (DP → HDMI 2.1 with DSC):** the blocks of noise after some reboots are fixed.
+- **BC-250 Sleep** updated to superkeka's v1.2.4.
 
-After updating the toolkit, reinstall the Combined Fix (it builds the driver on the spot, a few
-minutes) and reboot. KytyPS5-Native updates from the toolkit's own menu.
+To get the sound changes, re-run the **HDMI AC-3 Surround** install. For the CH7218 fix, reinstall
+the **Combined Fix with DSC** and reboot.
 
 ### Technical details
 
+- **Kyty: frames follow VRR, and GTA VI no longer jumps back** (Kyty build of 2026-12-18). The
+  toolkit's Kyty was built without direct present (xcb-dri3/xcb-present were missing from the build
+  container), so it never saw gamescope's VRR and kept a fixed 60 Hz cadence: between 40 and 60 fps
+  frames alternated 16 and 33 ms. It now follows VRR. GTA VI (PPSA38500) also shows its frames
+  through a copy again instead of the new direct imports (default since the last MastaG merge),
+  which could show a frame being redrawn and made the picture seem to go back.
+
+- **HDMI audio stays the default in Game Mode** (HDMI AC-3 Surround): a DS5 Bridge or a DualSense on
+  USB brings its own USB sound card, which could become the default output in Game Mode, so Steam's
+  sounds went to the controller. The AC-3 output now always wins unless you pick another output by
+  hand. Re-run the AC-3 install to get it.
+
+- **Dolby Digital 5.1 and 5.1 Virtual outputs** (HDMI AC-3 Surround): two outputs listed like
+  devices in Steam's and KDE's audio settings, both on the same Dolby Digital stream: "Dolby Digital
+  5.1", and "Dolby 5.1 Virtual (For 2.1 Systems)" for two speakers and a sub, which puts the center
+  on both speakers and widens the surround channels past them (crosstalk cancellation, as on a
+  soundbar). They never disappear: picking one while the HDMI card is on stereo PCM switches it
+  back to Dolby Digital. Re-run the AC-3 install to get them.
+- **HDMI AC-3 Surround stays on Dolby Digital in Game Mode**: entering Game Mode could drop the
+  HDMI card to stereo PCM (the card re-picks its profile when the screen re-initializes, and
+  stereo ranked higher). AC-3 now ranks first.
+
 - **BC-250 Sleep v1.2.4** (Extras → S): pinned to superkeka's v1.2.4 (checksum-verified). The
   sleep scripts are unchanged from v1.2.3; the Decky plugin package now names its repository.
-
-- **PS5 Pro shortcuts for KytyPS5-Native** (Emulators → P, experimental): adds a "<game> (PS5 Pro)"
-  Steam shortcut next to each Kyty game whose `param.json` has the PS5 Pro bit, started with
-  `--ps5-pro` (the fork's run script turns it into Kyty's `--trinity`, with a Linear, FSR or DLSS
-  PSSR upscaler). The normal shortcuts stay; `r` in the same option removes the twins. Steam must
-  be closed while the shortcuts are written.
 
 - **CH7218 DSC noise fix** (Combined Fix with DSC, kernel 7.2.7): amdgpu patch 0029 ports
   linux-cachyos-bc250 0046 (#40). After some warm reboots a CH7218 DP→HDMI 2.1 adapter shows
