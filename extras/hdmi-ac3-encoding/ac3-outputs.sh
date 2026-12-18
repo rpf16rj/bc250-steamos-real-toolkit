@@ -113,8 +113,11 @@ for o in 5.1 3.1 2.0; do
     pids+=($!)
 done
 
+# Reconciled at start and on audio events only (a sink or card coming or going, the default
+# output changing), plus every 30 s; pactl subscribe is one idle client, not a poll.
 last_switch=-10
-while sleep 1; do
+reconcile() {
+    local pid o ch links
     for pid in "${pids[@]}"; do
         kill -0 "$pid" 2>/dev/null || { kill "${pids[@]}" 2>/dev/null; exit 1; }
     done
@@ -131,4 +134,23 @@ while sleep 1; do
         pactl set-card-profile "$CARD" "$PROFILE" 2>/dev/null
         last_switch=$SECONDS
     fi
+}
+
+sleep 1
+reconcile
+exec {events}< <(pactl subscribe 2>/dev/null)
+while :; do
+    if read -r -t 30 -u "$events" line; then
+        case "$line" in
+            *"'new' on sink #"*|*"'remove' on sink #"*|*" on card #"*|*" on server"*) ;;
+            *) continue ;;
+        esac
+        sleep 0.3   # let the rest of a burst (a profile switch) land first
+        while read -r -t 0.2 -u "$events" line; do :; done
+    elif (( $? <= 128 )); then
+        break       # pactl subscribe ended (PipeWire restarted): systemd starts us again
+    fi
+    reconcile
 done
+kill "${pids[@]}" 2>/dev/null
+exit 1
