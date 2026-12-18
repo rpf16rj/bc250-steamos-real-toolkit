@@ -95,6 +95,10 @@ profile of the card):
 
 - **Dolby Digital 3.1 (Front + Center + Sub)** — PipeWire's channel mixer folds the games'
   surround channels into front left/right (-3 dB); center and LFE stay as they are.
+- **Dolby Digital 3.1 (Virtual Surround)** — like 3.1, but each surround channel also
+  reaches the opposite front speaker low-passed, delayed 0.27 ms and inverted (crosstalk
+  cancellation, as a soundbar's virtual surround does), with its highs shelved down, so
+  it sounds wider than the speakers. A PipeWire filter-chain (`ac3-outputs.sh`).
 - **Dolby Digital Stereo** — everything mixed into front left/right (center -3 dB, LFE
   mixed in).
 

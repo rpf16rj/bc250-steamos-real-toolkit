@@ -17,7 +17,9 @@ before the toolkit adopted numbered releases.
 - **Dolby Digital 5.1, 3.1 and Stereo outputs** (HDMI AC-3 Surround): three outputs listed like
   devices in Steam's and KDE's audio settings, all on the same Dolby Digital stream: "Dolby Digital
   5.1", "Dolby Digital 3.1 (Front + Center + Sub)" for 2 speakers + center + sub, and "Dolby
-  Digital Stereo". 3.1 and Stereo mix the games' surround channels into the front speakers. They
+  Digital Stereo". 3.1 and Stereo mix the games' surround channels into the front speakers; a
+  fourth, "Dolby Digital 3.1 (Virtual Surround)", also widens them past the speakers (crosstalk
+  cancellation, as on a soundbar). They
   never disappear: picking one while the HDMI card is on stereo PCM switches it back to Dolby
   Digital. Re-run the AC-3 install to get them.
 - **HDMI AC-3 Surround stays on Dolby Digital in Game Mode**: entering Game Mode could drop the

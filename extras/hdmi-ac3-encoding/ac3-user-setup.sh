@@ -187,7 +187,7 @@ WPEOF
             echo "SINK=$ac3_sink"
             install_downmix "$ac3_sink"
             pactl set-default-sink "$ac3_sink" 2>/dev/null || true
-            pactl list sinks short 2>/dev/null | grep -q "bc250-ac3-3.1" && echo "DOWNMIX=5.1,3.1,2.0" || echo "DOWNMIX="
+            pactl list sinks short 2>/dev/null | grep -q "bc250-ac3-3.1" && echo "DOWNMIX=5.1,3.1,2.0,3.1v" || echo "DOWNMIX="
             echo "SUCCESS"
         else
             echo "ERROR: AC-3 profile selected but no sink created"

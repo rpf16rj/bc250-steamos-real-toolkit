@@ -18,7 +18,8 @@ como histórico datado de antes da adoção de versões numeradas.
   dispositivos nas configurações de áudio da Steam e do KDE, todas no mesmo sinal Dolby Digital:
   "Dolby Digital 5.1", "Dolby Digital 3.1 (Front + Center + Sub)" para 2 caixas + center + sub, e
   "Dolby Digital Stereo". A 3.1 e a Stereo misturam os canais surround dos jogos nas caixas da
-  frente. Elas nunca somem: escolher uma enquanto a placa HDMI está em estéreo PCM volta a placa
+  frente; uma quarta, "Dolby Digital 3.1 (Virtual Surround)", também abre esse som para além das
+  caixas (cancelamento de crosstalk, como numa soundbar). Elas nunca somem: escolher uma enquanto a placa HDMI está em estéreo PCM volta a placa
   para Dolby Digital. Rode a instalação do AC-3 de novo para ganhar as três.
 - **HDMI AC-3 Surround continua em Dolby Digital no Modo Jogo**: ao entrar no Modo Jogo, a placa
   HDMI podia cair para estéreo PCM (ela escolhe o perfil de novo quando a tela reinicia, e o
